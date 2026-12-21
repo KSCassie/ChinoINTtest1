@@ -60,7 +60,7 @@ jobs:
       - name: Run Semgrep Scan
         run: |
           docker run --rm -v "${{ github.workspace }}:/src" semgrep/semgrep semgrep scan --config=auto --text --output=/src/semgrep-results.txt || true
-          touch semgrep-results.txt
+          [ -f semgrep-results.txt ] || touch semgrep-results.txt
 
       - name: Upload Semgrep Report
         if: always()
@@ -132,7 +132,7 @@ jobs:
             ffuf/ffuf -w /v/wordlist.txt \
             -u "${{ secrets.TARGET_URL }}/FUZZ" \
             -o /v/fuzz-results.txt -of md || true
-          touch fuzz-results.txt
+          [ -f fuzz-results.txt ] || touch fuzz-results.txt
 
       - name: Upload Ffuf Report
         if: always()
