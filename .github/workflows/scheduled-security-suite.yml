@@ -27,7 +27,7 @@ jobs:
             echo "enabled=true" >> $GITHUB_OUTPUT
           else
             echo "enabled=false" >> $GITHUB_OUTPUT
-            echo "未配置 TARGET_URL，本次测试跳过 OWASP ZAP 动态扫描。" > zap-skipped.txt
+            echo "TARGET_URL is not configured. OWASP ZAP DAST scan skipped." > zap-skipped.txt
           fi
 
       - name: ZAP Scan
@@ -117,7 +117,7 @@ jobs:
             echo "enabled=true" >> $GITHUB_OUTPUT
           else
             echo "enabled=false" >> $GITHUB_OUTPUT
-            echo "未配置 TARGET_URL，本次测试跳过 Ffuf 模糊测试。" > fuzz-results.txt
+            echo "TARGET_URL is not configured. Ffuf fuzzing scan skipped." > fuzz-results.txt
           fi
 
       - name: Download Fuzzing Wordlist
@@ -226,9 +226,9 @@ jobs:
           to: ${{ secrets.MAIL_TO }}
           from: GitHub Security Bot <${{ secrets.MAIL_USERNAME }}>
           body: |
-            定时安全测试已全部运行完成，详细报告已打包见附件（${{ env.ZIP_FILE }}）。
+            The scheduled cybersecurity test suite has completed. All detailed scan reports are attached in the archive（${{ env.ZIP_FILE }}）。
 
-            各模块运行状态：
+            Scan Module Status：
             1. OWASP ZAP (DAST): ${{ needs.zap_scan.result }}
             2. Semgrep (SAST): ${{ needs.semgrep_sast.result }}
             3. Trivy Scanner: ${{ needs.trivy_scan.result }}
@@ -236,6 +236,6 @@ jobs:
             5. Checkov (IaC): ${{ needs.checkov_iac.result }}
             6. Grype (SCA): ${{ needs.grype_scan.result }}
 
-            查看完整日志与报告下载：
+            Full logs and downloadable artifacts：
             ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           attachments: ${{ env.ZIP_FILE }}
