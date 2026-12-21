@@ -226,7 +226,7 @@ jobs:
           to: ${{ secrets.MAIL_TO }}
           from: GitHub Security Bot <${{ secrets.MAIL_USERNAME }}>
           body: |
-            The scheduled cybersecurity test suite has completed. All detailed scan reports are attached in the archive（${{ env.ZIP_FILE }}）。
+            The scheduled cybersecurity test suite has completed. All detailed scan reports are attached in the archive（${{ env.ZIP_FILE }}）.
 
             Scan Module Status：
             1. OWASP ZAP (DAST): ${{ needs.zap_scan.result }}
