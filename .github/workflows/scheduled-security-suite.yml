@@ -1,0 +1,241 @@
+name: "Scheduled Cybersecurity Test Suite"
+
+on:
+  schedule:
+    # 每周一早上 09:00（UTC 01:00）自动运行；如需每月 1 号运行改为 '0 1 1 * *'
+    - cron: '0 1 * * 1'
+  workflow_dispatch:
+
+jobs:
+  # 1. 渗透测试 (DAST) - OWASP ZAP
+  zap_scan:
+    runs-on: ubuntu-latest
+    name: "1. OWASP ZAP (DAST)"
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Check TARGET_URL
+        id: check_target
+        env:
+          TARGET_URL: ${{ secrets.TARGET_URL }}
+        run: |
+          if [ -n "$TARGET_URL" ]; then
+            echo "enabled=true" >> $GITHUB_OUTPUT
+          else
+            echo "enabled=false" >> $GITHUB_OUTPUT
+            echo "未配置 TARGET_URL，本次测试跳过 OWASP ZAP 动态扫描。" > zap-skipped.txt
+          fi
+
+      - name: ZAP Scan
+        if: steps.check_target.outputs.enabled == 'true'
+        uses: zaproxy/action-baseline@v0.15.0
+        with:
+          target: '${{ secrets.TARGET_URL }}/'
+          fail_action: true
+          create_issue: false
+
+      - name: Upload ZAP Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: 1-zap-dast-report
+          path: |
+            report_html.html
+            report_md.md
+            zap-skipped.txt
+          if-no-files-found: ignore
+
+  # 2. 静态代码分析 (SAST) - Semgrep
+  semgrep_sast:
+    runs-on: ubuntu-latest
+    name: "2. Semgrep (SAST)"
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Run Semgrep Scan
+        run: |
+          docker run --rm -v "${{ github.workspace }}:/src" semgrep/semgrep semgrep scan --config=auto --text --output=/src/semgrep-results.txt || true
+          touch semgrep-results.txt
+
+      - name: Upload Semgrep Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: 2-semgrep-sast-report
+          path: semgrep-results.txt
+
+  # 3. 文件系统漏洞扫描 (SAST) - Trivy
+  trivy_scan:
+    runs-on: ubuntu-latest
+    name: "3. Trivy Scanner"
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install Trivy Native CLI
+        uses: aquasecurity/setup-trivy@v0.2.6
+        with:
+          version: 'latest'
+
+      - name: Run Trivy Scan
+        run: |
+          trivy fs . \
+            --scanners vuln \
+            --severity MEDIUM,HIGH,CRITICAL \
+            --timeout 20m \
+            --parallel 1 \
+            --format table \
+            --output trivy-results.txt || true
+          touch trivy-results.txt
+
+      - name: Upload Trivy Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: 3-trivy-report
+          path: trivy-results.txt
+
+  # 4. 模糊测试 (Fuzzing) - Ffuf
+  api_fuzz:
+    runs-on: ubuntu-latest
+    name: "4. Ffuf Web Fuzzer"
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Check TARGET_URL
+        id: check_target
+        env:
+          TARGET_URL: ${{ secrets.TARGET_URL }}
+        run: |
+          if [ -n "$TARGET_URL" ]; then
+            echo "enabled=true" >> $GITHUB_OUTPUT
+          else
+            echo "enabled=false" >> $GITHUB_OUTPUT
+            echo "未配置 TARGET_URL，本次测试跳过 Ffuf 模糊测试。" > fuzz-results.txt
+          fi
+
+      - name: Download Fuzzing Wordlist
+        if: steps.check_target.outputs.enabled == 'true'
+        run: |
+          curl -s https://raw.githubusercontent.com/danielmiessler/SecLists/master/Discovery/Web-Content/api-endpoints-top100.txt -o wordlist.txt
+
+      - name: Execute Ffuf Fuzzing Attack
+        if: steps.check_target.outputs.enabled == 'true'
+        run: |
+          docker run --rm -v "${{ github.workspace }}:/v" \
+            ffuf/ffuf -w /v/wordlist.txt \
+            -u "${{ secrets.TARGET_URL }}/FUZZ" \
+            -o /v/fuzz-results.txt -of md || true
+          touch fuzz-results.txt
+
+      - name: Upload Ffuf Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: 4-ffuf-fuzzing-report
+          path: fuzz-results.txt
+
+  # 5. 安全配置审计 (IaC) - Checkov
+  checkov_iac:
+    runs-on: ubuntu-latest
+    name: "5. Checkov (IaC)"
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Checkov
+        run: pip install checkov
+
+      - name: Run Checkov Configuration Scan
+        run: |
+          checkov -d . --output cli > checkov-results.txt || true
+          touch checkov-results.txt
+
+      - name: Upload Checkov Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: 5-checkov-iac-report
+          path: checkov-results.txt
+
+  # 6. 依赖漏洞扫描 (SCA) - Syft & Grype
+  grype_scan:
+    runs-on: ubuntu-latest
+    name: "6. Grype (SCA)"
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Run Grype Scan & Save Table Report
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/anchore/grype/main/install.sh | sh -s -- -b /usr/local/bin
+          grype dir:. -o table > grype-results.txt || true
+          touch grype-results.txt
+
+      - name: Upload Grype Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: 6-grype-sca-report
+          path: grype-results.txt
+
+  # 7. 汇总打包全部报告并自动发邮件
+  send_consolidated_report:
+    needs: [zap_scan, semgrep_sast, trivy_scan, api_fuzz, checkov_iac, grype_scan]
+    if: always()
+    runs-on: ubuntu-latest
+    name: "7. Bundle Reports & Send Email"
+    steps:
+      - name: Download All Scan Reports
+        uses: actions/download-artifact@v4
+        with:
+          path: all-reports
+
+      - name: Zip All Reports
+        run: |
+          REPORT_DATE=$(date +%Y-%m-%d)
+          zip -r "security-reports-${REPORT_DATE}.zip" all-reports/
+          echo "ZIP_FILE=security-reports-${REPORT_DATE}.zip" >> $GITHUB_ENV
+
+      - name: Upload Combined Report Archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: combined-security-reports
+          path: ${{ env.ZIP_FILE }}
+
+      - name: Send Consolidated Report via Email
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: ${{ secrets.MAIL_SERVER }}
+          server_port: ${{ secrets.MAIL_PORT }}
+          secure: true # 端口 465 填 true；端口 587 填 false
+          username: ${{ secrets.MAIL_USERNAME }}
+          password: ${{ secrets.MAIL_PASSWORD }}
+          subject: "[Cybersecurity Report] ${{ github.repository }} - Scheduled Scan Results"
+          to: ${{ secrets.MAIL_TO }}
+          from: GitHub Security Bot <${{ secrets.MAIL_USERNAME }}>
+          body: |
+            定时安全测试已全部运行完成，详细报告已打包见附件（${{ env.ZIP_FILE }}）。
+
+            各模块运行状态：
+            1. OWASP ZAP (DAST): ${{ needs.zap_scan.result }}
+            2. Semgrep (SAST): ${{ needs.semgrep_sast.result }}
+            3. Trivy Scanner: ${{ needs.trivy_scan.result }}
+            4. Ffuf Fuzzing: ${{ needs.api_fuzz.result }}
+            5. Checkov (IaC): ${{ needs.checkov_iac.result }}
+            6. Grype (SCA): ${{ needs.grype_scan.result }}
+
+            查看完整日志与报告下载：
+            ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          attachments: ${{ env.ZIP_FILE }}
