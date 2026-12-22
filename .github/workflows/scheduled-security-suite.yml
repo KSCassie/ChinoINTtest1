@@ -164,7 +164,7 @@ jobs:
       - name: Collect Repo Reports
         run: |
           mkdir -p "out/${{ steps.meta.outputs.slug }}"
-          echo "${{ matrix.repo }}" > "out/${{ steps.meta.outputs.slug }}/.repo_name"
+          echo "${{ matrix.repo }}" > "out/${{ steps.meta.outputs.slug }}/repo_name.txt"
           mv semgrep-results.* trivy-results.* checkov-results.* grype-results.* "out/${{ steps.meta.outputs.slug }}/"
 
       - name: Upload Repo Scan Reports
@@ -251,7 +251,7 @@ jobs:
           for d in raw-reports/*/; do
             [ -d "$d" ] || continue
             name=$(basename "$d" | sed 's/^repo-report-//')
-            if [ -f "${d}.repo_name" ]; then
+            if [ -f "${d}repo_name.txt" ]; then
               mkdir -p "reports/$name"
               cp -r "${d}." "reports/$name/"
             else
@@ -295,7 +295,7 @@ jobs:
           repos_data = []
           for d in sorted([p for p in Path("reports").iterdir() if p.is_dir() and p.name != "_dynamic_web_scans"]):
               slug = d.name
-              repo_name = (d / ".repo_name").read_text(encoding="utf-8").strip() if (d / ".repo_name").exists() else slug.replace("__", "/")
+              repo_name = (d / "repo_name.txt").read_text(encoding="utf-8").strip() if (d / ".repo_name").exists() else slug.replace("__", "/")
 
               # 1. Semgrep
               sg_count, sg_top = 0, []
