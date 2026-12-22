@@ -1,4 +1,4 @@
-name: "Scheduled Cybersecurity Test Suite"
+name: "Multi-Repo Cybersecurity Test Suite"
 
 on:
   schedule:
@@ -6,77 +6,114 @@ on:
     - cron: '0 1 * * 1'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
-  # 1. 渗透测试 (DAST) - OWASP ZAP
-  zap_scan:
+  # ============================================================
+  # 阶段 0：自动发现目标账号 / 组织下的所有未归档仓库（支持公开与私有）
+  # ============================================================
+  discover_repos:
+    name: "0. Discover Target Repositories"
     runs-on: ubuntu-latest
-    name: "1. OWASP ZAP (DAST)"
-    permissions:
-      contents: read
-      issues: write
+    outputs:
+      repos: ${{ steps.fetch.outputs.repos }}
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Check TARGET_URL
-        id: check_target
+      - name: Fetch All Non-Archived Repositories
+        id: fetch
         env:
-          TARGET_URL: ${{ secrets.TARGET_URL }}
+          GH_PAT: ${{ secrets.GH_PAT }}
+          DEFAULT_TOKEN: ${{ github.token }}
+          TARGET_OWNER: ${{ vars.TARGET_OWNER || github.repository_owner }}
         run: |
-          if [ -n "$TARGET_URL" ]; then
-            echo "enabled=true" >> $GITHUB_OUTPUT
-          else
-            echo "enabled=false" >> $GITHUB_OUTPUT
-            echo "TARGET_URL is not configured. OWASP ZAP DAST scan skipped." > zap-skipped.txt
-          fi
+          python3 - << 'EOF'
+          import json, os, urllib.request, urllib.error
 
-      - name: ZAP Scan
-        if: steps.check_target.outputs.enabled == 'true'
-        uses: zaproxy/action-baseline@v0.15.0
-        with:
-          target: '${{ secrets.TARGET_URL }}/'
-          fail_action: true
-          create_issue: false
+          owner = os.environ["TARGET_OWNER"].strip()
+          pat = os.environ.get("GH_PAT", "").strip()
+          token = pat or os.environ.get("DEFAULT_TOKEN", "").strip()
+          headers = {"Accept": "application/vnd.github+json", "User-Agent": "security-suite"}
+          if token:
+              headers["Authorization"] = f"Bearer {token}"
 
-      - name: Upload ZAP Report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: 1-zap-dast-report
-          path: |
-            report_html.html
-            report_md.md
-            zap-skipped.txt
-          if-no-files-found: ignore
+          def api_get(url):
+              req = urllib.request.Request(url, headers=headers)
+              with urllib.request.urlopen(req) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
 
-  # 2. 静态代码分析 (SAST) - Semgrep
-  semgrep_sast:
+          info = api_get(f"https://api.github.com/users/{owner}")
+          is_org = info.get("type") == "Organization"
+
+          repos = []
+          page = 1
+          while True:
+              if is_org:
+                  url = f"https://api.github.com/orgs/{owner}/repos?type=all&per_page=100&page={page}"
+              elif pat:
+                  # 有 PAT 时使用 /user/repos 才能同时拉到个人账号下的私有仓库
+                  url = f"https://api.github.com/user/repos?affiliation=owner&per_page=100&page={page}"
+              else:
+                  url = f"https://api.github.com/users/{owner}/repos?type=owner&per_page=100&page={page}"
+
+              try:
+                  batch = api_get(url)
+              except urllib.error.HTTPError:
+                  batch = api_get(f"https://api.github.com/users/{owner}/repos?type=owner&per_page=100&page={page}")
+
+              if not batch:
+                  break
+              for r in batch:
+                  if r.get("owner", {}).get("login", "").lower() != owner.lower():
+                      continue
+                  if not r.get("archived") and r.get("size", 0) > 0:
+                      repos.append(r["full_name"])
+              if len(batch) < 100:
+                  break
+              page += 1
+
+          repos = sorted(set(repos))
+          print(f"Discovered {len(repos)} repositories under {owner}: {repos}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"repos={json.dumps(repos)}\n")
+          EOF
+
+  # ============================================================
+  # 阶段 1：对自动发现的所有仓库并行执行 4 项代码/配置/依赖扫描
+  # ============================================================
+  scan_repos:
+    name: "1. Scan ${{ matrix.repo }}"
+    needs: discover_repos
+    if: needs.discover_repos.outputs.repos != '[]'
     runs-on: ubuntu-latest
-    name: "2. Semgrep (SAST)"
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        repo: ${{ fromJSON(needs.discover_repos.outputs.repos) }}
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
+      - name: Prepare Safe Repo Name
+        id: meta
+        run: |
+          SLUG=$(echo "${{ matrix.repo }}" | tr '/' '__')
+          echo "slug=$SLUG" >> $GITHUB_OUTPUT
 
+      - name: Checkout Target Repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ matrix.repo }}
+          token: ${{ secrets.GH_PAT || github.token }}
+
+      # 工具 1：Semgrep (SAST)
       - name: Run Semgrep Scan
         run: |
-          docker run --rm -v "${{ github.workspace }}:/src" semgrep/semgrep semgrep scan --config=auto --text --output=/src/semgrep-results.txt || true
+          docker run --rm -v "${{ github.workspace }}:/src" semgrep/semgrep \
+            semgrep scan --config=auto --text --output=/src/semgrep-results.txt || true
+          docker run --rm -v "${{ github.workspace }}:/src" semgrep/semgrep \
+            semgrep scan --config=auto --json --output=/src/semgrep-results.json || true
           [ -f semgrep-results.txt ] || touch semgrep-results.txt
+          [ -f semgrep-results.json ] || echo '{}' > semgrep-results.json
 
-      - name: Upload Semgrep Report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: 2-semgrep-sast-report
-          path: semgrep-results.txt
-
-  # 3. 文件系统漏洞扫描 (SAST) - Trivy
-  trivy_scan:
-    runs-on: ubuntu-latest
-    name: "3. Trivy Scanner"
-    steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-
+      # 工具 2：Trivy Filesystem Scanner (SAST / Vuln)
       - name: Install Trivy Native CLI
         uses: aquasecurity/setup-trivy@v0.2.6
         with:
@@ -91,128 +128,533 @@ jobs:
             --parallel 1 \
             --format table \
             --output trivy-results.txt || true
-          touch trivy-results.txt
+          trivy fs . \
+            --scanners vuln \
+            --severity MEDIUM,HIGH,CRITICAL \
+            --timeout 20m \
+            --parallel 1 \
+            --format json \
+            --output trivy-results.json || true
+          [ -f trivy-results.txt ] || touch trivy-results.txt
+          [ -f trivy-results.json ] || echo '{}' > trivy-results.json
 
-      - name: Upload Trivy Report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: 3-trivy-report
-          path: trivy-results.txt
-
-  # 4. 模糊测试 (Fuzzing) - Ffuf
-  api_fuzz:
-    runs-on: ubuntu-latest
-    name: "4. Ffuf Web Fuzzer"
-    steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-
-      - name: Check TARGET_URL
-        id: check_target
-        env:
-          TARGET_URL: ${{ secrets.TARGET_URL }}
-        run: |
-          if [ -n "$TARGET_URL" ]; then
-            echo "enabled=true" >> $GITHUB_OUTPUT
-          else
-            echo "enabled=false" >> $GITHUB_OUTPUT
-            echo "TARGET_URL is not configured. Ffuf fuzzing scan skipped." > fuzz-results.txt
-          fi
-
-      - name: Download Fuzzing Wordlist
-        if: steps.check_target.outputs.enabled == 'true'
-        run: |
-          curl -s https://raw.githubusercontent.com/danielmiessler/SecLists/master/Discovery/Web-Content/api-endpoints-top100.txt -o wordlist.txt
-
-      - name: Execute Ffuf Fuzzing Attack
-        if: steps.check_target.outputs.enabled == 'true'
-        run: |
-          docker run --rm -v "${{ github.workspace }}:/v" \
-            ffuf/ffuf -w /v/wordlist.txt \
-            -u "${{ secrets.TARGET_URL }}/FUZZ" \
-            -o /v/fuzz-results.txt -of md || true
-          [ -f fuzz-results.txt ] || touch fuzz-results.txt
-
-      - name: Upload Ffuf Report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: 4-ffuf-fuzzing-report
-          path: fuzz-results.txt
-
-  # 5. 安全配置审计 (IaC) - Checkov
-  checkov_iac:
-    runs-on: ubuntu-latest
-    name: "5. Checkov (IaC)"
-    steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-
+      # 工具 3：Checkov (IaC)
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
-      - name: Install Checkov
-        run: pip install checkov
-
-      - name: Run Checkov Configuration Scan
+      - name: Install & Run Checkov
         run: |
+          pip install -q checkov
           checkov -d . --output cli > checkov-results.txt || true
-          touch checkov-results.txt
+          checkov -d . --output json > checkov-results.json || true
+          [ -f checkov-results.txt ] || touch checkov-results.txt
+          [ -f checkov-results.json ] || echo '{}' > checkov-results.json
 
-      - name: Upload Checkov Report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: 5-checkov-iac-report
-          path: checkov-results.txt
-
-  # 6. 依赖漏洞扫描 (SCA) - Syft & Grype
-  grype_scan:
-    runs-on: ubuntu-latest
-    name: "6. Grype (SCA)"
-    steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-
-      - name: Run Grype Scan & Save Table Report
+      # 工具 4：Syft & Grype (SCA)
+      - name: Run Grype Scan
         run: |
           curl -sSfL https://raw.githubusercontent.com/anchore/grype/main/install.sh | sh -s -- -b /usr/local/bin
           grype dir:. -o table > grype-results.txt || true
-          touch grype-results.txt
+          grype dir:. -o json > grype-results.json || true
+          [ -f grype-results.txt ] || touch grype-results.txt
+          [ -f grype-results.json ] || echo '{}' > grype-results.json
 
-      - name: Upload Grype Report
+      - name: Collect Repo Reports
+        run: |
+          mkdir -p "out/${{ steps.meta.outputs.slug }}"
+          echo "${{ matrix.repo }}" > "out/${{ steps.meta.outputs.slug }}/.repo_name"
+          mv semgrep-results.* trivy-results.* checkov-results.* grype-results.* "out/${{ steps.meta.outputs.slug }}/"
+
+      - name: Upload Repo Scan Reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: 6-grype-sca-report
-          path: grype-results.txt
+          name: repo-report-${{ steps.meta.outputs.slug }}
+          path: out/${{ steps.meta.outputs.slug }}/
 
-  # 7. 汇总打包全部报告并自动发邮件
+  # ============================================================
+  # 阶段 2：动态扫描（工具 5 OWASP ZAP + 工具 6 Ffuf）
+  # ============================================================
+  dynamic_scans:
+    name: "2. Dynamic Scans (OWASP ZAP & Ffuf)"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Check TARGET_URL
+        id: check_target
+        env:
+          TARGET_URL: ${{ secrets.TARGET_URL }}
+        run: |
+          mkdir -p out/_dynamic_web_scans
+          if [ -n "$TARGET_URL" ]; then
+            echo "enabled=true" >> $GITHUB_OUTPUT
+          else
+            echo "enabled=false" >> $GITHUB_OUTPUT
+            echo "TARGET_URL is not configured. OWASP ZAP DAST scan skipped." > out/_dynamic_web_scans/zap-skipped.txt
+            echo "TARGET_URL is not configured. Ffuf fuzzing scan skipped." > out/_dynamic_web_scans/fuzz-results.txt
+          fi
+
+      # 工具 5：OWASP ZAP (DAST)
+      - name: ZAP Baseline Scan
+        if: steps.check_target.outputs.enabled == 'true'
+        uses: zaproxy/action-baseline@v0.15.0
+        continue-on-error: true
+        with:
+          target: '${{ secrets.TARGET_URL }}/'
+          fail_action: true
+          create_issue: false
+
+      - name: Collect ZAP Reports
+        if: steps.check_target.outputs.enabled == 'true'
+        run: |
+          cp report_html.html report_md.md out/_dynamic_web_scans/ 2>/dev/null || true
+
+      # 工具 6：Ffuf (Fuzzing)
+      - name: Ffuf Fuzzing Scan
+        if: steps.check_target.outputs.enabled == 'true'
+        run: |
+          curl -s https://raw.githubusercontent.com/danielmiessler/SecLists/master/Discovery/Web-Content/api-endpoints-top100.txt -o wordlist.txt
+          docker run --rm -v "${{ github.workspace }}:/v" \
+            ffuf/ffuf -w /v/wordlist.txt \
+            -u "${{ secrets.TARGET_URL }}/FUZZ" \
+            -o /v/fuzz-results.txt -of md || true
+          [ -f fuzz-results.txt ] && mv fuzz-results.txt out/_dynamic_web_scans/ || touch out/_dynamic_web_scans/fuzz-results.txt
+
+      - name: Upload Dynamic Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dynamic-web-scans
+          path: out/_dynamic_web_scans/
+
+  # ============================================================
+  # 阶段 3：跨仓库汇总打包 + 生成直观 HTML 导航邮件并自动发送
+  # ============================================================
   send_consolidated_report:
-    needs: [zap_scan, semgrep_sast, trivy_scan, api_fuzz, checkov_iac, grype_scan]
+    name: "3. Bundle Reports & Send Digest Email"
+    needs: [discover_repos, scan_repos, dynamic_scans]
     if: always()
     runs-on: ubuntu-latest
-    name: "7. Bundle Reports & Send Email"
     steps:
-      - name: Download All Scan Reports
-        uses: actions/download-artifact@v4
+      - name: Download All Artifacts
+        uses: actions/download-artifact@v4.1.8
         with:
-          path: all-reports
+          path: raw-reports
 
-      - name: Zip All Reports
+      - name: Organize Clean Folder & Zip
         run: |
+          mkdir -p reports
+          for d in raw-reports/*/; do
+            [ -d "$d" ] || continue
+            name=$(basename "$d" | sed 's/^repo-report-//')
+            if [ -f "${d}.repo_name" ]; then
+              mkdir -p "reports/$name"
+              cp -r "${d}." "reports/$name/"
+            else
+              mkdir -p "reports/_dynamic_web_scans"
+              cp -r "${d}." "reports/_dynamic_web_scans/"
+            fi
+          done
           REPORT_DATE=$(date +%Y-%m-%d)
-          zip -r "security-reports-${REPORT_DATE}.zip" all-reports/
-          echo "ZIP_FILE=security-reports-${REPORT_DATE}.zip" >> $GITHUB_ENV
+          ZIP_FILE="security-reports-${REPORT_DATE}.zip"
+          zip -rq "$ZIP_FILE" reports/
+          echo "ZIP_FILE=$ZIP_FILE" >> $GITHUB_ENV
 
       - name: Upload Combined Report Archive
         uses: actions/upload-artifact@v4
         with:
           name: combined-security-reports
           path: ${{ env.ZIP_FILE }}
+      
+      - name: Generate Intuitive HTML Digest Email
+        run: |
+          python3 - << 'EOF'
+          import json, os, html
+          from collections import defaultdict, Counter
+          from pathlib import Path
+
+          run_url = f"{os.environ.get('GITHUB_SERVER_URL','https://github.com')}/{os.environ.get('GITHUB_REPOSITORY','')}/actions/runs/{os.environ.get('GITHUB_RUN_ID','')}"
+          zip_name = os.environ.get("ZIP_FILE", "security-reports.zip")
+
+          SEV_RANK = {"Critical": 4, "High": 3, "Medium": 2, "Moderate": 2, "Low": 1, "Unknown": 0}
+          SEV_STYLE = {
+              "Critical": ("#82071e", "#ffebe9"),
+              "High": ("#cf222e", "#ffebe9"),
+              "Medium": ("#9a6700", "#fff8c5"),
+              "Moderate": ("#9a6700", "#fff8c5"),
+              "Low": ("#57606a", "#eaeef2"),
+          }
+
+          def pill(text, fg, bg):
+              return f'<span style="display:inline-block;background:{bg};color:{fg};font-size:11px;font-weight:600;padding:2px 7px;border-radius:10px;white-space:nowrap;">{html.escape(str(text))}</span>'
+
+          repos_data = []
+          for d in sorted([p for p in Path("reports").iterdir() if p.is_dir() and p.name != "_dynamic_web_scans"]):
+              slug = d.name
+              repo_name = (d / ".repo_name").read_text(encoding="utf-8").strip() if (d / ".repo_name").exists() else slug.replace("__", "/")
+
+              # 1. Semgrep
+              sg_count, sg_top = 0, []
+              if (d / "semgrep-results.json").exists():
+                  try:
+                      res = json.loads((d / "semgrep-results.json").read_text(encoding="utf-8") or "{}").get("results") or []
+                      sg_count = len(res)
+                      for it in res[:2]:
+                          rule = (it.get("check_id") or "rule").split(".")[-1]
+                          sg_top.append(f"{rule} ({it.get('path','-')}:{it.get('start',{}).get('line','?')})")
+                  except Exception:
+                      pass
+
+              # 2. Checkov（只关心失败项）
+              ck_failed, ck_top = 0, []
+              if (d / "checkov-results.json").exists():
+                  try:
+                      raw = json.loads((d / "checkov-results.json").read_text(encoding="utf-8") or "{}")
+                      for blk in (raw if isinstance(raw, list) else [raw]):
+                          ck_failed += int((blk.get("summary") or {}).get("failed", 0) or 0)
+                          for fc in (blk.get("results", {}).get("failed_checks") or []):
+                              if len(ck_top) < 2:
+                                  ck_top.append(f"{fc.get('check_id','')} — {fc.get('check_name','')} ({fc.get('file_path','')})")
+                  except Exception:
+                      pass
+
+              # 3. Grype + Trivy 依赖漏洞合并去重
+              pkg_map = defaultdict(lambda: {"fix": "", "loc": "-", "cves": {}})
+              def add_cve(pkg, ver, fix, loc, cve, sev):
+                  if not pkg or not cve:
+                      return
+                  sev_norm = (sev or "Unknown").capitalize()
+                  if sev_norm == "Moderate":
+                      sev_norm = "Medium"
+                  k = (pkg, ver or "-")
+                  pkg_map[k]["cves"][cve] = sev_norm
+                  if fix and not pkg_map[k]["fix"]:
+                      pkg_map[k]["fix"] = fix
+                  if loc and loc != "-" and pkg_map[k]["loc"] == "-":
+                      pkg_map[k]["loc"] = loc
+
+              if (d / "grype-results.json").exists():
+                  try:
+                      for m in json.loads((d / "grype-results.json").read_text(encoding="utf-8") or "{}").get("matches") or []:
+                          v, a = m.get("vulnerability", {}), m.get("artifact", {})
+                          fixes = (v.get("fix") or {}).get("versions") or []
+                          locs = a.get("locations") or []
+                          add_cve(a.get("name"), a.get("version"), fixes[0] if fixes else "", locs[0].get("path", "-") if locs else "-", v.get("id"), v.get("severity"))
+                  except Exception:
+                      pass
+
+              if (d / "trivy-results.json").exists():
+                  try:
+                      for r in json.loads((d / "trivy-results.json").read_text(encoding="utf-8") or "{}").get("Results") or []:
+                          for v in r.get("Vulnerabilities") or []:
+                              add_cve(v.get("PkgName"), v.get("InstalledVersion"), v.get("FixedVersion", ""), r.get("Target", "-"), v.get("VulnerabilityID"), v.get("Severity"))
+                  except Exception:
+                      pass
+
+              # 按最高严重度排序依赖包
+              deps = []
+              crit_high = 0
+              total_cves = 0
+              for (pkg, ver), info in pkg_map.items():
+                  counts = Counter(info["cves"].values())
+                  top_sev = max(counts.keys(), key=lambda s: SEV_RANK.get(s, 0))
+                  crit_high += counts["Critical"] + counts["High"]
+                  total_cves += sum(counts.values())
+                  deps.append((SEV_RANK.get(top_sev, 0), sum(counts.values()), pkg, ver, info["fix"], info["loc"], counts))
+              deps.sort(key=lambda x: (-x[0], -x[1], x[2]))
+
+              has_issue = (total_cves > 0) or (sg_count > 0) or (ck_failed > 0)
+              repos_data.append({
+                  "slug": slug, "name": repo_name, "has_issue": has_issue,
+                  "crit_high": crit_high, "total_cves": total_cves, "deps": deps,
+                  "sg_count": sg_count, "sg_top": sg_top, "ck_failed": ck_failed, "ck_top": ck_top
+              })
+
+          # 有高危/有问题的仓库自动排最前面
+          repos_data.sort(key=lambda r: (-r["crit_high"], -r["total_cves"], -(r["sg_count"] + r["ck_failed"]), r["name"]))
+
+          total_repos = len(repos_data)
+          total_crit_high = sum(r["crit_high"] for r in repos_data)
+          total_code_cfg = sum(r["sg_count"] + r["ck_failed"] for r in repos_data)
+          affected_repos = sum(1 for r in repos_data if r["has_issue"])
+
+          # 顶部总览表
+          summary_rows = ""
+          for r in repos_data:
+              sca_cell = pill(f"{r['crit_high']} High/Crit" if r["crit_high"] else f"{r['total_cves']} Med/Low", "#cf222e" if r["crit_high"] else "#9a6700", "#ffebe9" if r["crit_high"] else "#fff8c5") if r["total_cves"] else pill("Clean", "#116329", "#dafbe1")
+              sg_cell = pill(f"{r['sg_count']} issues", "#9a6700", "#fff8c5") if r["sg_count"] else pill("Clean", "#116329", "#dafbe1")
+              ck_cell = pill(f"{r['ck_failed']} failed", "#cf222e", "#ffebe9") if r["ck_failed"] else pill("Clean", "#116329", "#dafbe1")
+              summary_rows += f"""
+              <tr>
+                <td style="padding:9px 10px;border-bottom:1px solid #eaeef2;font-weight:600;color:#24292f;">{html.escape(r['name'])}</td>
+                <td style="padding:9px 10px;border-bottom:1px solid #eaeef2;text-align:center;">{sca_cell}</td>
+                <td style="padding:9px 10px;border-bottom:1px solid #eaeef2;text-align:center;">{sg_cell}</td>
+                <td style="padding:9px 10px;border-bottom:1px solid #eaeef2;text-align:center;">{ck_cell}</td>
+              </tr>"""
+
+          # 重点行动区：仅展开存在问题的仓库，且每项保持极简紧凑
+          action_cards = ""
+          for r in [x for x in repos_data if x["has_issue"]]:
+              dep_rows = ""
+              for _, _, pkg, ver, fix, loc, counts in r["deps"][:5]:
+                  sev_badges = " ".join(pill(f"{counts[s]} {s}", *SEV_STYLE.get(s, ("#57606a", "#eaeef2"))) for s in ["Critical", "High", "Medium", "Low"] if counts[s])
+                  ver_html = f'<span style="background:#ffebe9;color:#cf222e;font-family:monospace;font-size:11px;padding:1px 5px;border-radius:3px;">{html.escape(ver)}</span>'
+                  if fix:
+                      ver_html += f' &rarr; <span style="background:#dafbe1;color:#116329;font-family:monospace;font-size:11px;padding:1px 5px;border-radius:3px;">{html.escape(fix)}</span>'
+                  dep_rows += f"""
+                  <tr>
+                    <td style="padding:7px 6px;border-top:1px solid #eaeef2;font-family:monospace;font-size:12px;font-weight:600;">{html.escape(pkg)}<div style="font-size:11px;font-weight:400;color:#57606a;">{html.escape(loc)}</div></td>
+                    <td style="padding:7px 6px;border-top:1px solid #eaeef2;white-space:nowrap;">{ver_html}</td>
+                    <td style="padding:7px 6px;border-top:1px solid #eaeef2;text-align:right;">{sev_badges}</td>
+                  </tr>"""
+
+              extra_deps = f'<div style="font-size:11px;color:#0969da;margin-top:6px;">+ {len(r["deps"])-5} more packages — see <code>reports/{html.escape(r["slug"])}/grype-results.txt</code></div>' if len(r["deps"]) > 5 else ""
+
+              dep_block = f"""
+              <div style="margin-top:10px;">
+                <div style="font-size:12px;font-weight:700;color:#24292f;margin-bottom:4px;">Dependencies (Top priority)</div>
+                <table cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;">{dep_rows}</table>
+                {extra_deps}
+              </div>""" if dep_rows else ""
+
+              sg_block = f"""
+              <div style="margin-top:10px;padding-top:8px;border-top:1px solid #eaeef2;font-size:12px;">
+                <strong>Code (Semgrep, {r['sg_count']}):</strong>
+                <ul style="margin:4px 0 0 0;padding-left:18px;color:#57606a;">{''.join(f'<li><code>{html.escape(x)}</code></li>' for x in r['sg_top'])}</ul>
+              </div>""" if r["sg_count"] else ""
+
+              ck_block = f"""
+              <div style="margin-top:10px;padding-top:8px;border-top:1px solid #eaeef2;font-size:12px;">
+                <strong>Config (Checkov, {r['ck_failed']} failed):</strong>
+                <ul style="margin:4px 0 0 0;padding-left:18px;color:#57606a;">{''.join(f'<li><code>{html.escape(x)}</code></li>' for x in r['ck_top'])}</ul>
+              </div>""" if r["ck_failed"] else ""
+
+              action_cards += f"""
+              <div style="border:1px solid #d0d7de;border-radius:8px;padding:14px 16px;margin-top:14px;">
+                <table cellpadding="0" cellspacing="0" border="0" style="width:100%;"><tr>
+                  <td style="font-size:15px;font-weight:700;color:#0969da;">&#9888;&#65039; {html.escape(r['name'])}</td>
+                  <td style="text-align:right;font-size:11px;color:#57606a;">ZIP: <code>reports/{html.escape(r['slug'])}/</code></td>
+                </tr></table>
+                {dep_block}{sg_block}{ck_block}
+              </div>"""
+
+          if not action_cards:
+              action_cards = '<div style="margin-top:16px;padding:14px;background:#dafbe1;color:#116329;border-radius:6px;font-size:13px;font-weight:600;">&#9989; All scanned repositories are clean. No action required.</div>'
+
+          dyn_dir = Path("reports/_dynamic_web_scans")
+          dyn_note = "Completed — see <code>reports/_dynamic_web_scans/</code> in ZIP" if (dyn_dir / "report_html.html").exists() else "Skipped (TARGET_URL not configured)"
+
+          email_html = f"""<!DOCTYPE html>
+          <html>
+          <body style="margin:0;padding:20px;background:#ffffff;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;color:#24292f;">
+            <div style="max-width:680px;margin:0 auto;">
+              <h1 style="font-size:20px;font-weight:700;margin:0 0 4px 0;">Cybersecurity Digest</h1>
+              <p style="font-size:12px;color:#57606a;margin:0 0 16px 0;">Full logs &amp; raw reports attached: <code>{html.escape(zip_name)}</code></p>
+
+              <!-- 第一层：3 个核心 KPI -->
+              <table cellpadding="0" cellspacing="0" border="0" style="width:100%;margin-bottom:16px;">
+                <tr>
+                  <td style="width:33%;padding:10px;background:#f6f8fa;border:1px solid #d0d7de;border-radius:6px;text-align:center;">
+                    <div style="font-size:20px;font-weight:700;color:#24292f;">{affected_repos}/{total_repos}</div>
+                    <div style="font-size:11px;color:#57606a;">Repos Need Review</div>
+                  </td>
+                  <td style="width:8px;"></td>
+                  <td style="width:33%;padding:10px;background:{'#ffebe9' if total_crit_high else '#dafbe1'};border:1px solid {'#ff8182' if total_crit_high else '#4ac26b'};border-radius:6px;text-align:center;">
+                    <div style="font-size:20px;font-weight:700;color:{'#cf222e' if total_crit_high else '#116329'};">{total_crit_high}</div>
+                    <div style="font-size:11px;color:{'#cf222e' if total_crit_high else '#116329'};">Critical / High CVEs</div>
+                  </td>
+                  <td style="width:8px;"></td>
+                  <td style="width:33%;padding:10px;background:{'#fff8c5' if total_code_cfg else '#dafbe1'};border:1px solid {'#d4a72c' if total_code_cfg else '#4ac26b'};border-radius:6px;text-align:center;">
+                    <div style="font-size:20px;font-weight:700;color:{'#9a6700' if total_code_cfg else '#116329'};">{total_code_cfg}</div>
+                    <div style="font-size:11px;color:{'#9a6700' if total_code_cfg else '#116329'};">Code &amp; Config Issues</div>
+                  </td>
+                </tr>
+              </table>
+
+              <!-- 多仓库状态总览表 -->
+              <table cellpadding="0" cellspacing="0" border="0" style="width:100%;border:1px solid #d0d7de;border-radius:6px;border-collapse:collapse;font-size:12px;">
+                <tr style="background:#f6f8fa;">
+                  <th style="padding:8px 10px;text-align:left;border-bottom:1px solid #d0d7de;">Repository</th>
+                  <th style="padding:8px 10px;text-align:center;border-bottom:1px solid #d0d7de;">Dependencies</th>
+                  <th style="padding:8px 10px;text-align:center;border-bottom:1px solid #d0d7de;">Code</th>
+                  <th style="padding:8px 10px;text-align:center;border-bottom:1px solid #d0d7de;">Config</th>
+                </tr>
+                {summary_rows}
+              </table>
+
+              <!-- 第二层：重点行动项（仅展示有问题的仓库） -->
+              <h2 style="font-size:15px;font-weight:700;margin:20px 0 4px 0;">Priority Findings</h2>
+              {action_cards}
+
+              <div style="margin-top:16px;font-size:11px;color:#57606a;">
+                <strong>Web / API Scans (ZAP &amp; Ffuf):</strong> {dyn_note}
+              </div>
+
+              <div style="margin-top:18px;">
+                <a href="{html.escape(run_url)}" style="display:inline-block;background:#0969da;color:#ffffff;text-decoration:none;font-size:13px;font-weight:600;padding:9px 18px;border-radius:6px;">View Full Run &amp; Artifacts</a>
+              </div>
+            </div>
+          </body>
+          </html>"""
+
+          Path("email-report.html").write_text(email_html, encoding="utf-8")
+          EOF
+
+              # Checkov
+              ckv_failed, ckv_passed, ckv_samples = 0, 0, []
+              if (d / "checkov-results.json").exists():
+                  try:
+                      raw = json.loads((d / "checkov-results.json").read_text(encoding="utf-8") or "{}")
+                      for block in (raw if isinstance(raw, list) else [raw]):
+                          s = block.get("summary") or {}
+                          ckv_passed += int(s.get("passed", 0) or 0)
+                          ckv_failed += int(s.get("failed", 0) or 0)
+                          for fc in (block.get("results", {}).get("failed_checks") or []):
+                              if len(ckv_samples) < 3:
+                                  ckv_samples.append((fc.get("check_id", ""), fc.get("check_name", ""), fc.get("file_path", "")))
+                  except Exception:
+                      pass
+
+              # Grype + Trivy
+              grouped = defaultdict(list)
+              def add_vuln(pkg, ver, fix, loc, cve, sev):
+                  key = (pkg or "unknown", ver or "-", fix or "", loc or "-")
+                  entry = (cve or "UNKNOWN", (sev or "Unknown").capitalize())
+                  if entry not in grouped[key]:
+                      grouped[key].append(entry)
+
+              if (d / "grype-results.json").exists():
+                  try:
+                      gr = json.loads((d / "grype-results.json").read_text(encoding="utf-8") or "{}")
+                      for m in gr.get("matches") or []:
+                          v, a = m.get("vulnerability", {}), m.get("artifact", {})
+                          fixes = (v.get("fix") or {}).get("versions") or []
+                          locs = a.get("locations") or []
+                          add_vuln(a.get("name"), a.get("version"), fixes[0] if fixes else "", locs[0].get("path", "-") if locs else "-", v.get("id"), v.get("severity"))
+                  except Exception:
+                      pass
+
+              if (d / "trivy-results.json").exists():
+                  try:
+                      tr = json.loads((d / "trivy-results.json").read_text(encoding="utf-8") or "{}")
+                      for r in tr.get("Results") or []:
+                          target = r.get("Target", "-")
+                          for v in r.get("Vulnerabilities") or []:
+                              add_vuln(v.get("PkgName"), v.get("InstalledVersion"), v.get("FixedVersion", ""), target, v.get("VulnerabilityID"), v.get("Severity"))
+                  except Exception:
+                      pass
+
+              total_cves = sum(len(vs) for vs in grouped.values())
+
+              summary_rows += f"""
+              <tr>
+                <td style="padding:10px;border-bottom:1px solid #d0d7de;font-weight:600;color:#0969da;">{html.escape(repo_name)}</td>
+                <td style="padding:10px;border-bottom:1px solid #d0d7de;text-align:center;">{badge(f'{semgrep_count} issues' if semgrep_count else 'Clean', '#fff8c5' if semgrep_count else '#dafbe1', '#9a6700' if semgrep_count else '#116329')}</td>
+                <td style="padding:10px;border-bottom:1px solid #d0d7de;text-align:center;">{badge(f'{ckv_failed} failed' if ckv_failed else 'Clean', '#ffebe9' if ckv_failed else '#dafbe1', '#cf222e' if ckv_failed else '#116329')}</td>
+                <td style="padding:10px;border-bottom:1px solid #d0d7de;text-align:center;">{badge(f'{total_cves} CVEs' if total_cves else 'Clean', '#ffebe9' if total_cves else '#dafbe1', '#cf222e' if total_cves else '#116329')}</td>
+              </tr>"""
+
+              dep_cards = ""
+              for (pkg, ver, fix, loc), vulns in list(grouped.items())[:8]:
+                  fix_td = f"""
+                    <td style="vertical-align:top;padding-left:20px;">
+                      <div style="font-size:11px;color:#57606a;margin-bottom:3px;">Upgrade to</div>
+                      <span style="display:inline-block;background:#dafbe1;color:#116329;font-family:monospace;font-size:12px;font-weight:600;padding:2px 6px;border-radius:4px;">~&gt; {html.escape(fix)}</span>
+                    </td>""" if fix else ""
+                  v_html = "".join(
+                      f'<div style="font-size:12px;line-height:1.5;color:#24292f;"><strong>{html.escape(c)}</strong> <span style="color:#57606a;">{html.escape(s)} severity</span></div>'
+                      for c, s in vulns[:5]
+                  )
+                  if len(vulns) > 5:
+                      v_html += f'<div style="font-size:11px;color:#0969da;">+ {len(vulns)-5} more in attached report</div>'
+                  dep_cards += f"""
+                  <div style="border-top:1px solid #eaeef2;padding:12px 0;">
+                    <table cellpadding="0" cellspacing="0" border="0"><tr>
+                      <td style="vertical-align:top;min-width:160px;">
+                        <div style="font-size:11px;color:#57606a;margin-bottom:3px;">Dependency</div>
+                        <div style="font-size:14px;font-weight:700;font-family:monospace;">{html.escape(pkg)}</div>
+                      </td>
+                      <td style="vertical-align:top;padding-left:20px;">
+                        <div style="font-size:11px;color:#57606a;margin-bottom:3px;">Version</div>
+                        <span style="display:inline-block;background:#ffebe9;color:#cf222e;font-family:monospace;font-size:12px;font-weight:600;padding:2px 6px;border-radius:4px;">{html.escape(ver)}</span>
+                      </td>
+                      {fix_td}
+                    </tr></table>
+                    <div style="font-size:12px;color:#57606a;margin-top:6px;">Defined in: <code style="color:#24292f;">{html.escape(loc)}</code></div>
+                    <div style="margin-top:6px;">{v_html}</div>
+                  </div>"""
+
+              if len(grouped) > 8:
+                  dep_cards += f'<div style="font-size:12px;color:#0969da;padding:6px 0;">+ {len(grouped)-8} more vulnerable dependencies in attached report</div>'
+              if not dep_cards:
+                  dep_cards = '<div style="font-size:13px;color:#116329;padding:8px 0;">No vulnerable dependencies detected.</div>'
+
+              sg_html = "".join(f'<li><code>{html.escape(r)}</code> at <code>{html.escape(loc)}</code></li>' for r, loc in semgrep_samples)
+              ck_html = "".join(f'<li><code>{html.escape(cid)}</code>: {html.escape(cname)} (<code>{html.escape(fp)}</code>)</li>' for cid, cname, fp in ckv_samples)
+
+              repo_sections += f"""
+              <div style="border:1px solid #d0d7de;border-radius:8px;padding:18px;margin-top:20px;">
+                <div style="font-size:16px;font-weight:700;color:#0969da;margin-bottom:4px;">&#9888;&#65039; {html.escape(repo_name)}</div>
+                <div style="font-size:12px;color:#57606a;margin-bottom:10px;">Detailed files in ZIP: <code>reports/{html.escape(slug)}/</code></div>
+
+                <div style="font-size:13px;font-weight:700;margin-top:12px;">1. Dependencies (Grype / Trivy) — {total_cves} CVEs</div>
+                <div style="font-size:11px;color:#57606a;margin-bottom:4px;">Full report: <code>reports/{html.escape(slug)}/grype-results.txt</code> &amp; <code>trivy-results.txt</code></div>
+                {dep_cards}
+
+                <div style="border-top:1px solid #d0d7de;margin-top:12px;padding-top:12px;">
+                  <div style="font-size:13px;font-weight:700;">2. Static Code Analysis (Semgrep) — {semgrep_count} findings</div>
+                  <div style="font-size:11px;color:#57606a;">Full report: <code>reports/{html.escape(slug)}/semgrep-results.txt</code></div>
+                  {f'<ul style="font-size:12px;margin:6px 0;padding-left:18px;">{sg_html}</ul>' if sg_html else '<div style="font-size:12px;color:#116329;margin-top:4px;">Clean</div>'}
+                </div>
+
+                <div style="border-top:1px solid #d0d7de;margin-top:12px;padding-top:12px;">
+                  <div style="font-size:13px;font-weight:700;">3. Configuration Audit (Checkov) — {ckv_passed} passed, {ckv_failed} failed</div>
+                  <div style="font-size:11px;color:#57606a;">Full report: <code>reports/{html.escape(slug)}/checkov-results.txt</code></div>
+                  {f'<ul style="font-size:12px;margin:6px 0;padding-left:18px;">{ck_html}</ul>' if ck_html else '<div style="font-size:12px;color:#116329;margin-top:4px;">All checks passed</div>'}
+                </div>
+              </div>"""
+
+          dyn_status = "Skipped (TARGET_URL not configured)"
+          dyn_dir = Path("reports/_dynamic_web_scans")
+          if (dyn_dir / "report_html.html").exists():
+              dyn_status = "Completed — see reports/_dynamic_web_scans/report_html.html & fuzz-results.txt"
+
+          email_html = f"""<!DOCTYPE html>
+          <html>
+          <body style="margin:0;padding:24px;background:#ffffff;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;color:#24292f;">
+            <div style="max-width:720px;margin:0 auto;">
+              <h1 style="font-size:22px;font-weight:700;margin:0 0 4px 0;">Cybersecurity Alert Digest</h1>
+              <p style="font-size:13px;color:#57606a;margin:0 0 18px 0;">Consolidated scan summary across {len(repo_dirs)} repository(s). Attachment: <code>{html.escape(zip_name)}</code></p>
+
+              <table cellpadding="0" cellspacing="0" border="0" style="width:100%;border:1px solid #d0d7de;border-radius:6px;border-collapse:collapse;font-size:13px;">
+                <tr style="background:#f6f8fa;">
+                  <th style="padding:10px;text-align:left;border-bottom:1px solid #d0d7de;">Repository</th>
+                  <th style="padding:10px;text-align:center;border-bottom:1px solid #d0d7de;">Semgrep (SAST)</th>
+                  <th style="padding:10px;text-align:center;border-bottom:1px solid #d0d7de;">Checkov (IaC)</th>
+                  <th style="padding:10px;text-align:center;border-bottom:1px solid #d0d7de;">Grype/Trivy (SCA)</th>
+                </tr>
+                {summary_rows}
+              </table>
+
+              <div style="font-size:12px;color:#57606a;margin-top:10px;">
+                <strong>Dynamic Scans (OWASP ZAP &amp; Ffuf):</strong> {html.escape(dyn_status)}
+              </div>
+
+              {repo_sections}
+
+              <div style="margin-top:24px;">
+                <a href="{html.escape(run_url)}" style="display:inline-block;background:#0969da;color:#ffffff;text-decoration:none;font-size:14px;font-weight:600;padding:10px 20px;border-radius:6px;">Review full workflow logs &amp; artifacts</a>
+              </div>
+            </div>
+          </body>
+          </html>"""
+
+          Path("email-report.html").write_text(email_html, encoding="utf-8")
+          EOF
 
       - name: Send Consolidated Report via Email
         uses: dawidd6/action-send-mail@v3
@@ -222,20 +664,11 @@ jobs:
           secure: true # 端口 465 填 true；端口 587 填 false
           username: ${{ secrets.MAIL_USERNAME }}
           password: ${{ secrets.MAIL_PASSWORD }}
-          subject: "[Cybersecurity Report] ${{ github.repository }} - Scheduled Scan Results"
+          subject: "[Cybersecurity Digest] Multi-Repo Scheduled Scan Summary"
           to: ${{ secrets.MAIL_TO }}
           from: GitHub Security Bot <${{ secrets.MAIL_USERNAME }}>
-          body: |
-            The scheduled cybersecurity test suite has completed. All detailed scan reports are attached in the archive（${{ env.ZIP_FILE }}）.
-
-            Scan Module Status：
-            1. OWASP ZAP (DAST): ${{ needs.zap_scan.result }}
-            2. Semgrep (SAST): ${{ needs.semgrep_sast.result }}
-            3. Trivy Scanner: ${{ needs.trivy_scan.result }}
-            4. Ffuf Fuzzing: ${{ needs.api_fuzz.result }}
-            5. Checkov (IaC): ${{ needs.checkov_iac.result }}
-            6. Grype (SCA): ${{ needs.grype_scan.result }}
-
-            Full logs and downloadable artifacts：
+          content_type: text/html
+          html_body: file://email-report.html
+          attachments: ${{ env.ZIP_FILE }}
             ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           attachments: ${{ env.ZIP_FILE }}
