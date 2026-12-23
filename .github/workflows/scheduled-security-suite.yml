@@ -228,7 +228,7 @@ jobs:
             curl -sSL https://github.com/ffuf/ffuf/releases/download/v2.1.0/ffuf_2.1.0_linux_amd64.tar.gz -o ffuf.tar.gz
             tar -xzf ffuf.tar.gz ffuf
             chmod +x ffuf
-            curl -sSL https://raw.githubusercontent.com/danielmiessler/SecLists/master/Discovery/Web-Content/api-endpoints-top100.txt -o wordlist.txt
+            curl -sSL https://raw.githubusercontent.com/danielmiessler/SecLists/master/Discovery/Web-Content/api/api-endpoints.txt -o wordlist.txt
             ./ffuf -w wordlist.txt -u "${CLEAN_URL}/FUZZ" -o fuzz-results.txt -of md || true
             [ -f fuzz-results.txt ] && mv fuzz-results.txt out/_dynamic_web_scans/ || touch out/_dynamic_web_scans/fuzz-results.txt
 
