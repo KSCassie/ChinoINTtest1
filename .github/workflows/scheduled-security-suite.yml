@@ -50,7 +50,6 @@ jobs:
               if is_org:
                   url = f"https://api.github.com/orgs/{owner}/repos?type=all&per_page=100&page={page}"
               elif pat:
-                  # 有 PAT 时使用 /user/repos 才能同时拉到个人账号下的私有仓库
                   url = f"https://api.github.com/user/repos?affiliation=owner&per_page=100&page={page}"
               else:
                   url = f"https://api.github.com/users/{owner}/repos?type=owner&per_page=100&page={page}"
@@ -232,7 +231,7 @@ jobs:
           path: out/_dynamic_web_scans/
 
   # ============================================================
-  # 阶段 3：跨仓库汇总打包 + 生成直观 HTML 导航邮件并自动发送
+  # 阶段 3：跨仓库汇总打包 + 生成邮件正文与可折叠交互网页 + 自动发送
   # ============================================================
   send_consolidated_report:
     name: "3. Bundle Reports & Send Digest Email"
@@ -269,125 +268,174 @@ jobs:
         with:
           name: combined-security-reports
           path: ${{ env.ZIP_FILE }}
-      
+
       - name: Generate Intuitive HTML Digest Email
         run: |
           python3 - << 'EOF'
-          import json, os, html
+          import json, os, html, re
           from collections import defaultdict, Counter
           from pathlib import Path
 
           run_url = f"{os.environ.get('GITHUB_SERVER_URL','https://github.com')}/{os.environ.get('GITHUB_REPOSITORY','')}/actions/runs/{os.environ.get('GITHUB_RUN_ID','')}"
           zip_name = os.environ.get("ZIP_FILE", "security-reports.zip")
 
+          SEV_ORDER = ["Critical", "High", "Medium", "Low", "Unknown"]
           SEV_RANK = {"Critical": 4, "High": 3, "Medium": 2, "Moderate": 2, "Low": 1, "Unknown": 0}
           SEV_STYLE = {
-              "Critical": ("#82071e", "#ffebe9"),
-              "High": ("#cf222e", "#ffebe9"),
-              "Medium": ("#9a6700", "#fff8c5"),
-              "Moderate": ("#9a6700", "#fff8c5"),
-              "Low": ("#57606a", "#eaeef2"),
+              "Critical": ("#82071e", "#ffebe9", "#ff8182"),
+              "High": ("#cf222e", "#ffebe9", "#ffaba8"),
+              "Medium": ("#9a6700", "#fff8c5", "#d4a72c"),
+              "Moderate": ("#9a6700", "#fff8c5", "#d4a72c"),
+              "Low": ("#57606a", "#eaeef2", "#d0d7de"),
+              "Unknown": ("#57606a", "#eaeef2", "#d0d7de"),
           }
 
+          def one_complete_sentence(text):
+              if not text:
+                  return ""
+              s = re.sub(r"\s+", " ", str(text)).strip()
+              parts = re.split(r"(?<!\be\.g)(?<!\bi\.e)(?<!\bv\d)(?<=[.!?])\s+(?=[A-Z0-9`\"])", s)
+              if len(parts) > 1 and len(parts[0]) < 90 and not any(
+                  w in parts[0].lower() for w in ["vulnerab", "attack", "allow", "bypass", "inject", "overwrit", "travers", "dos", "denial", "pollut", "execut", "leak", "xss", "csrf", "ssrf", "flaw", "bug", "prior to", "before", "affected", "issue", "crash", "exhaust"]
+              ):
+                  return parts[1].strip()
+              return parts[0].strip()
+
           def pill(text, fg, bg):
-              return f'<span style="display:inline-block;background:{bg};color:{fg};font-size:11px;font-weight:600;padding:2px 7px;border-radius:10px;white-space:nowrap;">{html.escape(str(text))}</span>'
+              return f'<span style="display:inline-block;background:{bg};color:{fg};font-size:11px;font-weight:600;padding:2px 8px;border-radius:12px;white-space:nowrap;">{html.escape(str(text))}</span>'
 
           repos_data = []
           for d in sorted([p for p in Path("reports").iterdir() if p.is_dir() and p.name != "_dynamic_web_scans"]):
               slug = d.name
-              repo_name = (d / "repo_name.txt").read_text(encoding="utf-8").strip() if (d / ".repo_name").exists() else slug.replace("__", "/")
+              repo_name = (d / "repo_name.txt").read_text(encoding="utf-8").strip() if (d / "repo_name.txt").exists() else slug.replace("__", "/")
 
-              # 1. Semgrep
-              sg_count, sg_top = 0, []
+              sg_by_sev = defaultdict(list)
+              sg_all = []
               if (d / "semgrep-results.json").exists():
                   try:
-                      res = json.loads((d / "semgrep-results.json").read_text(encoding="utf-8") or "{}").get("results") or []
-                      sg_count = len(res)
-                      for it in res[:2]:
+                      for it in (json.loads((d / "semgrep-results.json").read_text(encoding="utf-8") or "{}").get("results") or []):
                           rule = (it.get("check_id") or "rule").split(".")[-1]
-                          sg_top.append(f"{rule} ({it.get('path','-')}:{it.get('start',{}).get('line','?')})")
+                          loc = f"{it.get('path','-')}:{it.get('start',{}).get('line','?')}"
+                          sev = (it.get("extra") or {}).get("severity", "WARNING").upper()
+                          msg = one_complete_sentence((it.get("extra") or {}).get("message", ""))
+                          entry = {"rule": rule, "loc": loc, "sev": sev, "msg": msg}
+                          sg_by_sev[sev].append(entry)
+                          sg_all.append(entry)
                   except Exception:
                       pass
 
-              # 2. Checkov（只关心失败项）
-              ck_failed, ck_top = 0, []
+              ck_items, ck_passed = [], 0
               if (d / "checkov-results.json").exists():
                   try:
                       raw = json.loads((d / "checkov-results.json").read_text(encoding="utf-8") or "{}")
                       for blk in (raw if isinstance(raw, list) else [raw]):
-                          ck_failed += int((blk.get("summary") or {}).get("failed", 0) or 0)
+                          ck_passed += int((blk.get("summary") or {}).get("passed", 0) or 0)
                           for fc in (blk.get("results", {}).get("failed_checks") or []):
-                              if len(ck_top) < 2:
-                                  ck_top.append(f"{fc.get('check_id','')} — {fc.get('check_name','')} ({fc.get('file_path','')})")
+                              lr = fc.get("file_line_range") or []
+                              ltxt = f":{lr[0]}-{lr[1]}" if len(lr) == 2 else ""
+                              ck_items.append({
+                                  "id": fc.get("check_id", ""),
+                                  "name": re.sub(r"\s+", " ", str(fc.get("check_name", ""))).strip(),
+                                  "loc": f"{fc.get('file_path','')}{ltxt}",
+                              })
                   except Exception:
                       pass
 
-              # 3. Grype + Trivy 依赖漏洞合并去重
-              pkg_map = defaultdict(lambda: {"fix": "", "loc": "-", "cves": {}})
-              def add_cve(pkg, ver, fix, loc, cve, sev):
+              cve_map = {}
+              pkg_meta = {}
+              def add_cve(pkg, ver, fix, loc, cve, sev, summary="", is_title=False):
                   if not pkg or not cve:
                       return
                   sev_norm = (sev or "Unknown").capitalize()
                   if sev_norm == "Moderate":
                       sev_norm = "Medium"
-                  k = (pkg, ver or "-")
-                  pkg_map[k]["cves"][cve] = sev_norm
-                  if fix and not pkg_map[k]["fix"]:
-                      pkg_map[k]["fix"] = fix
-                  if loc and loc != "-" and pkg_map[k]["loc"] == "-":
-                      pkg_map[k]["loc"] = loc
+                  ver_s = ver or "-"
+                  if (pkg, ver_s) not in pkg_meta:
+                      pkg_meta[(pkg, ver_s)] = {"fix": fix or "", "loc": loc or "-"}
+                  else:
+                      if fix and not pkg_meta[(pkg, ver_s)]["fix"]:
+                          pkg_meta[(pkg, ver_s)]["fix"] = fix
+                      if loc and loc != "-" and pkg_meta[(pkg, ver_s)]["loc"] == "-":
+                          pkg_meta[(pkg, ver_s)]["loc"] = loc
+                  key = (pkg, ver_s, cve)
+                  clean_s = re.sub(r"\s+", " ", str(summary)).strip() if is_title else one_complete_sentence(summary)
+                  prev = cve_map.get(key)
+                  if not prev:
+                      cve_map[key] = {"sev": sev_norm, "desc": clean_s, "is_title": is_title and bool(clean_s)}
+                  else:
+                      if SEV_RANK.get(sev_norm, 0) > SEV_RANK.get(prev["sev"], 0):
+                          prev["sev"] = sev_norm
+                      if is_title and clean_s:
+                          prev["desc"] = clean_s
+                          prev["is_title"] = True
+                      elif not prev["desc"] and clean_s:
+                          prev["desc"] = clean_s
 
               if (d / "grype-results.json").exists():
                   try:
-                      for m in json.loads((d / "grype-results.json").read_text(encoding="utf-8") or "{}").get("matches") or []:
+                      for m in (json.loads((d / "grype-results.json").read_text(encoding="utf-8") or "{}").get("matches") or []):
                           v, a = m.get("vulnerability", {}), m.get("artifact", {})
                           fixes = (v.get("fix") or {}).get("versions") or []
                           locs = a.get("locations") or []
-                          add_cve(a.get("name"), a.get("version"), fixes[0] if fixes else "", locs[0].get("path", "-") if locs else "-", v.get("id"), v.get("severity"))
+                          add_cve(a.get("name"), a.get("version"), fixes[0] if fixes else "", locs[0].get("path", "-") if locs else "-", v.get("id"), v.get("severity"), v.get("description", ""), is_title=False)
                   except Exception:
                       pass
 
               if (d / "trivy-results.json").exists():
                   try:
-                      for r in json.loads((d / "trivy-results.json").read_text(encoding="utf-8") or "{}").get("Results") or []:
-                          for v in r.get("Vulnerabilities") or []:
-                              add_cve(v.get("PkgName"), v.get("InstalledVersion"), v.get("FixedVersion", ""), r.get("Target", "-"), v.get("VulnerabilityID"), v.get("Severity"))
+                      for r in (json.loads((d / "trivy-results.json").read_text(encoding="utf-8") or "{}").get("Results") or []):
+                          for v in (r.get("Vulnerabilities") or []):
+                              title = (v.get("Title") or "").strip()
+                              add_cve(v.get("PkgName"), v.get("InstalledVersion"), v.get("FixedVersion", ""), r.get("Target", "-"), v.get("VulnerabilityID"), v.get("Severity"), title or v.get("Description", ""), is_title=bool(title))
                   except Exception:
                       pass
 
-              # 按最高严重度排序依赖包
-              deps = []
-              crit_high = 0
-              total_cves = 0
-              for (pkg, ver), info in pkg_map.items():
-                  counts = Counter(info["cves"].values())
-                  top_sev = max(counts.keys(), key=lambda s: SEV_RANK.get(s, 0))
-                  crit_high += counts["Critical"] + counts["High"]
-                  total_cves += sum(counts.values())
-                  deps.append((SEV_RANK.get(top_sev, 0), sum(counts.values()), pkg, ver, info["fix"], info["loc"], counts))
-              deps.sort(key=lambda x: (-x[0], -x[1], x[2]))
+              by_sev = defaultdict(lambda: defaultdict(list))
+              by_pkg = defaultdict(lambda: {"counts": Counter(), "top_rank": -1, "top_desc": ""})
+              for (pkg, ver, cve), info in cve_map.items():
+                  sv, dsc = info["sev"], info["desc"]
+                  by_sev[sv][(pkg, ver)].append((cve, dsc))
+                  by_pkg[(pkg, ver)]["counts"][sv] += 1
+                  rk = SEV_RANK.get(sv, 0)
+                  if dsc and (rk > by_pkg[(pkg, ver)]["top_rank"] or not by_pkg[(pkg, ver)]["top_desc"]):
+                      by_pkg[(pkg, ver)]["top_rank"] = rk
+                      by_pkg[(pkg, ver)]["top_desc"] = dsc
 
-              has_issue = (total_cves > 0) or (sg_count > 0) or (ck_failed > 0)
+              top_deps = []
+              for (pkg, ver), pinfo in by_pkg.items():
+                  meta = pkg_meta[(pkg, ver)]
+                  top_sev = max(pinfo["counts"].keys(), key=lambda s: SEV_RANK.get(s, 0))
+                  top_deps.append((SEV_RANK.get(top_sev, 0), sum(pinfo["counts"].values()), pkg, ver, meta["fix"], meta["loc"], pinfo["counts"], pinfo["top_desc"]))
+              top_deps.sort(key=lambda x: (-x[0], -x[1], x[2]))
+
+              crit_high = sum(len(v) for sv in ("Critical", "High") for v in by_sev[sv].values())
+              total_cves = len(cve_map)
+              has_issue = (total_cves > 0) or (len(sg_all) > 0) or (len(ck_items) > 0)
               repos_data.append({
                   "slug": slug, "name": repo_name, "has_issue": has_issue,
-                  "crit_high": crit_high, "total_cves": total_cves, "deps": deps,
-                  "sg_count": sg_count, "sg_top": sg_top, "ck_failed": ck_failed, "ck_top": ck_top
+                  "crit_high": crit_high, "total_cves": total_cves, "total_pkgs": len(pkg_meta),
+                  "by_sev": by_sev, "pkg_meta": pkg_meta, "top_deps": top_deps,
+                  "sg_by_sev": sg_by_sev, "sg_all": sg_all,
+                  "ck_items": ck_items, "ck_passed": ck_passed
               })
 
-          # 有高危/有问题的仓库自动排最前面
-          repos_data.sort(key=lambda r: (-r["crit_high"], -r["total_cves"], -(r["sg_count"] + r["ck_failed"]), r["name"]))
+          repos_data.sort(key=lambda r: (-r["crit_high"], -r["total_cves"], -(len(r["sg_all"]) + len(r["ck_items"])), r["name"]))
 
           total_repos = len(repos_data)
-          total_crit_high = sum(r["crit_high"] for r in repos_data)
-          total_code_cfg = sum(r["sg_count"] + r["ck_failed"] for r in repos_data)
           affected_repos = sum(1 for r in repos_data if r["has_issue"])
+          total_crit_high = sum(r["crit_high"] for r in repos_data)
+          total_code_cfg = sum(len(r["sg_all"]) + len(r["ck_items"]) for r in repos_data)
 
-          # 顶部总览表
+          dyn_dir = Path("reports/_dynamic_web_scans")
+          dyn_note = "Completed — see <code>reports/_dynamic_web_scans/</code> in ZIP" if (dyn_dir / "report_html.html").exists() else "Skipped (TARGET_URL not configured)"
+
+          # 输出 1：精简版邮件正文 (email-report.html)
           summary_rows = ""
+          action_cards = ""
           for r in repos_data:
               sca_cell = pill(f"{r['crit_high']} High/Crit" if r["crit_high"] else f"{r['total_cves']} Med/Low", "#cf222e" if r["crit_high"] else "#9a6700", "#ffebe9" if r["crit_high"] else "#fff8c5") if r["total_cves"] else pill("Clean", "#116329", "#dafbe1")
-              sg_cell = pill(f"{r['sg_count']} issues", "#9a6700", "#fff8c5") if r["sg_count"] else pill("Clean", "#116329", "#dafbe1")
-              ck_cell = pill(f"{r['ck_failed']} failed", "#cf222e", "#ffebe9") if r["ck_failed"] else pill("Clean", "#116329", "#dafbe1")
+              sg_cell = pill(f"{len(r['sg_all'])} issues", "#9a6700", "#fff8c5") if r["sg_all"] else pill("Clean", "#116329", "#dafbe1")
+              ck_cell = pill(f"{len(r['ck_items'])} failed", "#cf222e", "#ffebe9") if r["ck_items"] else pill("Clean", "#116329", "#dafbe1")
               summary_rows += f"""
               <tr>
                 <td style="padding:9px 10px;border-bottom:1px solid #eaeef2;font-weight:600;color:#24292f;">{html.escape(r['name'])}</td>
@@ -396,42 +444,38 @@ jobs:
                 <td style="padding:9px 10px;border-bottom:1px solid #eaeef2;text-align:center;">{ck_cell}</td>
               </tr>"""
 
-          # 重点行动区：仅展开存在问题的仓库，且每项保持极简紧凑
-          action_cards = ""
-          for r in [x for x in repos_data if x["has_issue"]]:
+              if not r["has_issue"]:
+                  continue
+
               dep_rows = ""
-              for _, _, pkg, ver, fix, loc, counts in r["deps"][:5]:
-                  sev_badges = " ".join(pill(f"{counts[s]} {s}", *SEV_STYLE.get(s, ("#57606a", "#eaeef2"))) for s in ["Critical", "High", "Medium", "Low"] if counts[s])
+              for _, _, pkg, ver, fix, loc, counts, desc in r["top_deps"][:5]:
+                  sev_badges = " ".join(pill(f"{counts[s]} {s}", SEV_STYLE[s][0], SEV_STYLE[s][1]) for s in ["Critical", "High", "Medium", "Low"] if counts[s])
                   ver_html = f'<span style="background:#ffebe9;color:#cf222e;font-family:monospace;font-size:11px;padding:1px 5px;border-radius:3px;">{html.escape(ver)}</span>'
                   if fix:
                       ver_html += f' &rarr; <span style="background:#dafbe1;color:#116329;font-family:monospace;font-size:11px;padding:1px 5px;border-radius:3px;">{html.escape(fix)}</span>'
+                  desc_line = f'<div style="font-size:11px;color:#57606a;margin-top:3px;line-height:1.4;">{html.escape(desc)}</div>' if desc else ""
                   dep_rows += f"""
                   <tr>
-                    <td style="padding:7px 6px;border-top:1px solid #eaeef2;font-family:monospace;font-size:12px;font-weight:600;">{html.escape(pkg)}<div style="font-size:11px;font-weight:400;color:#57606a;">{html.escape(loc)}</div></td>
-                    <td style="padding:7px 6px;border-top:1px solid #eaeef2;white-space:nowrap;">{ver_html}</td>
-                    <td style="padding:7px 6px;border-top:1px solid #eaeef2;text-align:right;">{sev_badges}</td>
+                    <td style="padding:8px 6px;border-top:1px solid #eaeef2;vertical-align:top;">
+                      <div style="font-family:monospace;font-size:12px;font-weight:700;color:#24292f;">{html.escape(pkg)} <span style="font-weight:400;color:#57606a;font-size:11px;">({html.escape(loc)})</span></div>
+                      {desc_line}
+                    </td>
+                    <td style="padding:8px 6px;border-top:1px solid #eaeef2;white-space:nowrap;vertical-align:top;">{ver_html}</td>
+                    <td style="padding:8px 6px;border-top:1px solid #eaeef2;text-align:right;vertical-align:top;">{sev_badges}</td>
                   </tr>"""
 
-              extra_deps = f'<div style="font-size:11px;color:#0969da;margin-top:6px;">+ {len(r["deps"])-5} more packages — see <code>reports/{html.escape(r["slug"])}/grype-results.txt</code></div>' if len(r["deps"]) > 5 else ""
+              extra_deps = f'<div style="font-size:11px;color:#0969da;margin-top:6px;">+ {len(r["top_deps"])-5} more packages — open attached <code>security-digest.html</code> to expand all</div>' if len(r["top_deps"]) > 5 else ""
+              dep_block = f'<div style="margin-top:10px;"><div style="font-size:12px;font-weight:700;margin-bottom:4px;">Dependencies (Top priority)</div><table cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;">{dep_rows}</table>{extra_deps}</div>' if dep_rows else ""
 
-              dep_block = f"""
-              <div style="margin-top:10px;">
-                <div style="font-size:12px;font-weight:700;color:#24292f;margin-bottom:4px;">Dependencies (Top priority)</div>
-                <table cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;">{dep_rows}</table>
-                {extra_deps}
-              </div>""" if dep_rows else ""
+              sg_items_html = "".join(
+                  f'<li style="margin-bottom:4px;"><code>{html.escape(it["rule"])}</code> <span style="color:#57606a;">({html.escape(it["loc"])})</span>'
+                  + (f'<div style="color:#57606a;font-size:11px;">{html.escape(it["msg"])}</div>' if it["msg"] else '') + '</li>'
+                  for it in r["sg_all"][:2]
+              )
+              sg_block = f'<div style="margin-top:10px;padding-top:8px;border-top:1px solid #eaeef2;font-size:12px;"><strong>Code (Semgrep, {len(r["sg_all"])}):</strong><ul style="margin:4px 0 0 0;padding-left:18px;">{sg_items_html}</ul></div>' if r["sg_all"] else ""
 
-              sg_block = f"""
-              <div style="margin-top:10px;padding-top:8px;border-top:1px solid #eaeef2;font-size:12px;">
-                <strong>Code (Semgrep, {r['sg_count']}):</strong>
-                <ul style="margin:4px 0 0 0;padding-left:18px;color:#57606a;">{''.join(f'<li><code>{html.escape(x)}</code></li>' for x in r['sg_top'])}</ul>
-              </div>""" if r["sg_count"] else ""
-
-              ck_block = f"""
-              <div style="margin-top:10px;padding-top:8px;border-top:1px solid #eaeef2;font-size:12px;">
-                <strong>Config (Checkov, {r['ck_failed']} failed):</strong>
-                <ul style="margin:4px 0 0 0;padding-left:18px;color:#57606a;">{''.join(f'<li><code>{html.escape(x)}</code></li>' for x in r['ck_top'])}</ul>
-              </div>""" if r["ck_failed"] else ""
+              ck_items_html = "".join(f'<li><code>{html.escape(it["id"])}</code> — {html.escape(it["name"])} (<code>{html.escape(it["loc"])}</code>)</li>' for it in r["ck_items"][:2])
+              ck_block = f'<div style="margin-top:10px;padding-top:8px;border-top:1px solid #eaeef2;font-size:12px;"><strong>Config (Checkov, {len(r["ck_items"])} failed):</strong><ul style="margin:4px 0 0 0;padding-left:18px;color:#57606a;">{ck_items_html}</ul></div>' if r["ck_items"] else ""
 
               action_cards += f"""
               <div style="border:1px solid #d0d7de;border-radius:8px;padding:14px 16px;margin-top:14px;">
@@ -445,37 +489,24 @@ jobs:
           if not action_cards:
               action_cards = '<div style="margin-top:16px;padding:14px;background:#dafbe1;color:#116329;border-radius:6px;font-size:13px;font-weight:600;">&#9989; All scanned repositories are clean. No action required.</div>'
 
-          dyn_dir = Path("reports/_dynamic_web_scans")
-          dyn_note = "Completed — see <code>reports/_dynamic_web_scans/</code> in ZIP" if (dyn_dir / "report_html.html").exists() else "Skipped (TARGET_URL not configured)"
-
           email_html = f"""<!DOCTYPE html>
-          <html>
-          <body style="margin:0;padding:20px;background:#ffffff;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;color:#24292f;">
-            <div style="max-width:680px;margin:0 auto;">
+          <html><body style="margin:0;padding:20px;background:#ffffff;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;color:#24292f;">
+            <div style="max-width:720px;margin:0 auto;">
               <h1 style="font-size:20px;font-weight:700;margin:0 0 4px 0;">Cybersecurity Digest</h1>
-              <p style="font-size:12px;color:#57606a;margin:0 0 16px 0;">Full logs &amp; raw reports attached: <code>{html.escape(zip_name)}</code></p>
+              <p style="font-size:12px;color:#57606a;margin:0 0 16px 0;">Interactive report attached: <code>security-digest.html</code> (open in browser to expand by severity) | Raw logs: <code>{html.escape(zip_name)}</code></p>
 
-              <!-- 第一层：3 个核心 KPI -->
-              <table cellpadding="0" cellspacing="0" border="0" style="width:100%;margin-bottom:16px;">
-                <tr>
-                  <td style="width:33%;padding:10px;background:#f6f8fa;border:1px solid #d0d7de;border-radius:6px;text-align:center;">
-                    <div style="font-size:20px;font-weight:700;color:#24292f;">{affected_repos}/{total_repos}</div>
-                    <div style="font-size:11px;color:#57606a;">Repos Need Review</div>
-                  </td>
-                  <td style="width:8px;"></td>
-                  <td style="width:33%;padding:10px;background:{'#ffebe9' if total_crit_high else '#dafbe1'};border:1px solid {'#ff8182' if total_crit_high else '#4ac26b'};border-radius:6px;text-align:center;">
-                    <div style="font-size:20px;font-weight:700;color:{'#cf222e' if total_crit_high else '#116329'};">{total_crit_high}</div>
-                    <div style="font-size:11px;color:{'#cf222e' if total_crit_high else '#116329'};">Critical / High CVEs</div>
-                  </td>
-                  <td style="width:8px;"></td>
-                  <td style="width:33%;padding:10px;background:{'#fff8c5' if total_code_cfg else '#dafbe1'};border:1px solid {'#d4a72c' if total_code_cfg else '#4ac26b'};border-radius:6px;text-align:center;">
-                    <div style="font-size:20px;font-weight:700;color:{'#9a6700' if total_code_cfg else '#116329'};">{total_code_cfg}</div>
-                    <div style="font-size:11px;color:{'#9a6700' if total_code_cfg else '#116329'};">Code &amp; Config Issues</div>
-                  </td>
-                </tr>
-              </table>
+              <table cellpadding="0" cellspacing="0" border="0" style="width:100%;margin-bottom:16px;"><tr>
+                <td style="width:33%;padding:10px;background:#f6f8fa;border:1px solid #d0d7de;border-radius:6px;text-align:center;">
+                  <div style="font-size:20px;font-weight:700;">{affected_repos}/{total_repos}</div><div style="font-size:11px;color:#57606a;">Repos Need Review</div>
+                </td><td style="width:8px;"></td>
+                <td style="width:33%;padding:10px;background:{'#ffebe9' if total_crit_high else '#dafbe1'};border:1px solid {'#ff8182' if total_crit_high else '#4ac26b'};border-radius:6px;text-align:center;">
+                  <div style="font-size:20px;font-weight:700;color:{'#cf222e' if total_crit_high else '#116329'};">{total_crit_high}</div><div style="font-size:11px;color:{'#cf222e' if total_crit_high else '#116329'};">Critical / High CVEs</div>
+                </td><td style="width:8px;"></td>
+                <td style="width:33%;padding:10px;background:{'#fff8c5' if total_code_cfg else '#dafbe1'};border:1px solid {'#d4a72c' if total_code_cfg else '#4ac26b'};border-radius:6px;text-align:center;">
+                  <div style="font-size:20px;font-weight:700;color:{'#9a6700' if total_code_cfg else '#116329'};">{total_code_cfg}</div><div style="font-size:11px;color:{'#9a6700' if total_code_cfg else '#116329'};">Code &amp; Config Issues</div>
+                </td>
+              </tr></table>
 
-              <!-- 多仓库状态总览表 -->
               <table cellpadding="0" cellspacing="0" border="0" style="width:100%;border:1px solid #d0d7de;border-radius:6px;border-collapse:collapse;font-size:12px;">
                 <tr style="background:#f6f8fa;">
                   <th style="padding:8px 10px;text-align:left;border-bottom:1px solid #d0d7de;">Repository</th>
@@ -486,22 +517,109 @@ jobs:
                 {summary_rows}
               </table>
 
-              <!-- 第二层：重点行动项（仅展示有问题的仓库） -->
               <h2 style="font-size:15px;font-weight:700;margin:20px 0 4px 0;">Priority Findings</h2>
               {action_cards}
 
-              <div style="margin-top:16px;font-size:11px;color:#57606a;">
-                <strong>Web / API Scans (ZAP &amp; Ffuf):</strong> {dyn_note}
-              </div>
-
-              <div style="margin-top:18px;">
-                <a href="{html.escape(run_url)}" style="display:inline-block;background:#0969da;color:#ffffff;text-decoration:none;font-size:13px;font-weight:600;padding:9px 18px;border-radius:6px;">View Full Run &amp; Artifacts</a>
-              </div>
+              <div style="margin-top:16px;font-size:11px;color:#57606a;"><strong>Web / API Scans (ZAP &amp; Ffuf):</strong> {dyn_note}</div>
+              <div style="margin-top:18px;"><a href="{html.escape(run_url)}" style="display:inline-block;background:#0969da;color:#ffffff;text-decoration:none;font-size:13px;font-weight:600;padding:9px 18px;border-radius:6px;">View Full Run &amp; Artifacts</a></div>
             </div>
-          </body>
-          </html>"""
-
+          </body></html>"""
           Path("email-report.html").write_text(email_html, encoding="utf-8")
+
+          # 输出 2：可折叠交互式网页附件 (security-digest.html)
+          repo_blocks = ""
+          for r in repos_data:
+              sca_badge = pill(f"{r['crit_high']} High/Crit" if r["crit_high"] else f"{r['total_cves']} Med/Low", "#cf222e" if r["crit_high"] else "#9a6700", "#ffebe9" if r["crit_high"] else "#fff8c5") if r["total_cves"] else pill("Clean", "#116329", "#dafbe1")
+              sg_badge = pill(f"{len(r['sg_all'])} findings", "#9a6700", "#fff8c5") if r["sg_all"] else pill("Clean", "#116329", "#dafbe1")
+              ck_badge = pill(f"{len(r['ck_items'])} failed", "#cf222e", "#ffebe9") if r["ck_items"] else pill("Clean", "#116329", "#dafbe1")
+
+              if r["total_cves"]:
+                  sev_layers = ""
+                  for sev in SEV_ORDER:
+                      pkgs_dict = r["by_sev"].get(sev)
+                      if not pkgs_dict:
+                          continue
+                      fg, bg, bdr = SEV_STYLE[sev]
+                      cve_cnt = sum(len(v) for v in pkgs_dict.values())
+                      pkg_cnt = len(pkgs_dict)
+                      pkg_blocks = ""
+                      for (pkg, ver), cves in sorted(pkgs_dict.items(), key=lambda x: (-len(x[1]), x[0][0])):
+                          meta = r["pkg_meta"][(pkg, ver)]
+                          ver_html = f'<span class="ver-old">{html.escape(ver)}</span>' + (f' &rarr; <span class="ver-new">{html.escape(meta["fix"])}</span>' if meta["fix"] else '')
+                          cve_rows = "".join(f'<div class="cve-row"><code class="cve-id">{html.escape(cid)}</code> <span class="desc">{html.escape(dsc or "See raw report in ZIP for details.")}</span></div>' for cid, dsc in sorted(cves))
+                          pkg_blocks += f'<details class="pkg-item"><summary><code class="pkg-name">{html.escape(pkg)}</code> <span class="pkg-loc">{html.escape(meta["loc"])}</span><span class="right-group">{ver_html} {pill(f"{len(cves)} CVE", fg, bg)}</span></summary><div class="pkg-body">{cve_rows}</div></details>'
+                      sev_layers += f'<details class="sev-layer" style="border-left:4px solid {bdr};"><summary class="sev-summary" style="background:{bg}55;">{pill(sev, fg, bg)} <span class="sev-meta">{cve_cnt} CVE(s) across {pkg_cnt} package(s)</span><span class="right-group hint">Click &#9656; to expand</span></summary><div class="sev-body">{pkg_blocks}</div></details>'
+                  dep_section = f'<div class="section"><div class="section-header"><span>1. Dependencies (SCA — Grype / Trivy)</span><span class="muted">{r["total_pkgs"]} packages, {r["total_cves"]} CVEs</span><span class="right-group">{sca_badge}</span></div>{sev_layers}</div>'
+              else:
+                  clean_dep = pill("Clean — 0 vulnerable packages", "#116329", "#dafbe1")
+                  dep_section = f'<div class="section"><div class="section-header"><span>1. Dependencies (SCA — Grype / Trivy)</span><span class="right-group">{clean_dep}</span></div></div>'
+
+              if r["sg_all"]:
+                  sg_layers = ""
+                  for sev in ["ERROR", "WARNING", "INFO"]:
+                      items = r["sg_by_sev"].get(sev)
+                      if not items:
+                          continue
+                      fg, bg, bdr = ("#cf222e", "#ffebe9", "#ff8182") if sev == "ERROR" else ("#9a6700", "#fff8c5", "#d4a72c") if sev == "WARNING" else ("#57606a", "#eaeef2", "#d0d7de")
+                      rows = "".join(f'<div class="item-row"><code>{html.escape(it["rule"])}</code> <span class="pkg-loc">{html.escape(it["loc"])}</span><div class="desc">{html.escape(it["msg"] or "See raw Semgrep report.")}</div></div>' for it in items)
+                      sg_layers += f'<details class="sev-layer" style="border-left:4px solid {bdr};"><summary class="sev-summary" style="background:{bg}55;">{pill(sev, fg, bg)} <span class="sev-meta">{len(items)} finding(s)</span><span class="right-group hint">Click &#9656; to expand</span></summary><div class="sev-body">{rows}</div></details>'
+                  sg_section = f'<div class="section"><div class="section-header"><span>2. Code Analysis (SAST — Semgrep)</span><span class="muted">{len(r["sg_all"])} findings</span><span class="right-group">{sg_badge}</span></div>{sg_layers}</div>'
+              else:
+                  clean_sg = pill("Clean", "#116329", "#dafbe1")
+                  sg_section = f'<div class="section"><div class="section-header"><span>2. Code Analysis (SAST — Semgrep)</span><span class="right-group">{clean_sg}</span></div></div>'
+
+              if r["ck_items"]:
+                  ck_rows = "".join(f'<div class="item-row"><code>{html.escape(it["id"])}</code> <span class="pkg-loc">{html.escape(it["loc"])}</span><div class="desc">{html.escape(it["name"])}</div></div>' for it in r["ck_items"])
+                  ck_section = f'<div class="section"><div class="section-header"><span>3. Configuration Audit (IaC — Checkov)</span><span class="muted">{len(r["ck_items"])} failed, {r["ck_passed"]} passed</span><span class="right-group">{ck_badge}</span></div><details class="sev-layer" style="border-left:4px solid #ff8182;"><summary class="sev-summary" style="background:#ffebe955;">{pill("FAILED", "#cf222e", "#ffebe9")} <span class="sev-meta">{len(r["ck_items"])} failed check(s)</span><span class="right-group hint">Click &#9656; to expand</span></summary><div class="sev-body">{ck_rows}</div></details></div>'
+              else:
+                  clean_ck = pill(f"Clean ({r['ck_passed']} passed)", "#116329", "#dafbe1")
+                  ck_section = f'<div class="section"><div class="section-header"><span>3. Configuration Audit (IaC — Checkov)</span><span class="right-group">{clean_ck}</span></div></div>'
+
+              repo_blocks += f'<div class="repo-card"><div class="repo-header"><span class="repo-title">{html.escape(r["name"])}</span><span class="right-group">{sca_badge} {sg_badge} {ck_badge}</span></div><div class="repo-body">{dep_section}{sg_section}{ck_section}</div></div>'
+
+          digest_html = f"""<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"><title>Cybersecurity Digest</title>
+          <style>
+            *{{box-sizing:border-box}} body{{margin:0;padding:28px 16px;background:#f6f8fa;color:#24292f;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;line-height:1.5}}
+            .container{{max-width:960px;margin:0 auto}} .header{{display:flex;justify-content:space-between;align-items:flex-end;flex-wrap:wrap;gap:12px;margin-bottom:18px}}
+            h1{{font-size:24px;margin:0 0 4px 0}} .subtitle{{font-size:13px;color:#57606a;margin:0}}
+            .controls button{{background:#fff;border:1px solid #d0d7de;border-radius:6px;padding:6px 12px;font-size:12px;font-weight:600;color:#24292f;cursor:pointer;margin-left:6px}}
+            .kpi-grid{{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:20px}}
+            .kpi{{background:#fff;border:1px solid #d0d7de;border-radius:8px;padding:14px;text-align:center}}
+            .kpi.danger{{background:#ffebe9;border-color:#ff8182;color:#cf222e}} .kpi.warn{{background:#fff8c5;border-color:#d4a72c;color:#9a6700}}
+            .kpi-num{{font-size:26px;font-weight:700;line-height:1.2}} .kpi-label{{font-size:12px;margin-top:2px;opacity:.9}}
+            .muted{{color:#57606a;font-size:12px;font-weight:400}} .hint{{color:#57606a;font-size:11px;font-weight:400}}
+            .right-group{{margin-left:auto;display:inline-flex;flex-wrap:wrap;gap:5px;align-items:center}}
+            .repo-card{{background:#fff;border:1px solid #d0d7de;border-radius:10px;margin-bottom:18px;overflow:hidden}}
+            .repo-header{{padding:14px 18px;background:#f6f8fa;border-bottom:1px solid #d0d7de;display:flex;align-items:center;gap:10px;flex-wrap:wrap}}
+            .repo-title{{font-size:17px;font-weight:700;color:#0969da}} .repo-body{{padding:14px 18px}}
+            .section{{margin-bottom:14px}} .section:last-child{{margin-bottom:0}}
+            .section-header{{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:14px;font-weight:700;padding-bottom:6px;border-bottom:1px solid #eaeef2;margin-bottom:8px}}
+            details>summary{{list-style:none;cursor:pointer;display:flex;align-items:center;gap:8px;flex-wrap:wrap;user-select:none}}
+            details>summary::-webkit-details-marker{{display:none}}
+            details>summary::before{{content:"▸";display:inline-block;width:14px;color:#57606a;font-size:13px;transition:transform .15s}}
+            details[open]>summary::before{{transform:rotate(90deg)}}
+            .sev-layer{{border:1px solid #d0d7de;border-radius:6px;margin-bottom:8px;overflow:hidden;background:#fff}}
+            .sev-summary{{padding:9px 12px;font-size:13px}} .sev-meta{{font-size:12px;font-weight:600}} .sev-body{{border-top:1px solid #eaeef2;padding:8px 12px;background:#fbfcfd}}
+            .pkg-item{{background:#fff;border:1px solid #eaeef2;border-radius:6px;margin-bottom:6px}} .pkg-item:last-child{{margin-bottom:0}}
+            .pkg-item>summary{{padding:8px 10px;font-size:13px}} .pkg-body{{border-top:1px solid #eaeef2;padding:8px 12px 8px 26px}}
+            .pkg-name{{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-weight:700}} .pkg-loc{{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;color:#57606a}}
+            .ver-old{{background:#ffebe9;color:#cf222e;font-family:monospace;font-size:11px;padding:1px 5px;border-radius:4px;font-weight:600}}
+            .ver-new{{background:#dafbe1;color:#116329;font-family:monospace;font-size:11px;padding:1px 5px;border-radius:4px;font-weight:600}}
+            .cve-row,.item-row{{padding:6px 0;border-top:1px dashed #eaeef2;font-size:12px}} .cve-row:first-child,.item-row:first-child{{border-top:none}}
+            .cve-id{{font-weight:700;margin-right:6px;white-space:nowrap}} .desc{{color:#4b5563;font-size:12px;line-height:1.5;margin-top:2px}}
+            .footer{{font-size:12px;color:#57606a;margin-top:18px;padding-top:12px;border-top:1px solid #d0d7de}}
+          </style></head><body><div class="container">
+            <div class="header"><div><h1>Cybersecurity Alert Digest</h1><p class="subtitle">Repositories and categories are always visible. Expand any &#9656; severity layer for concise one-sentence summaries.</p></div>
+            <div class="controls"><button onclick="document.querySelectorAll('details').forEach(d=>d.open=true)">Expand all</button><button onclick="document.querySelectorAll('details').forEach(d=>d.open=false)">Collapse all</button></div></div>
+            <div class="kpi-grid">
+              <div class="kpi"><div class="kpi-num">{affected_repos}/{total_repos}</div><div class="kpi-label">Repos Need Review</div></div>
+              <div class="kpi {'danger' if total_crit_high else ''}"><div class="kpi-num">{total_crit_high}</div><div class="kpi-label">Critical / High CVEs</div></div>
+              <div class="kpi {'warn' if total_code_cfg else ''}"><div class="kpi-num">{total_code_cfg}</div><div class="kpi-label">Code &amp; Config Issues</div></div>
+            </div>
+            {repo_blocks}
+            <div class="footer"><strong>Web / API Scans (OWASP ZAP &amp; Ffuf):</strong> {dyn_note}</div>
+          </div></body></html>"""
+          Path("security-digest.html").write_text(digest_html, encoding="utf-8")
           EOF
 
       - name: Send Consolidated Report via Email
@@ -517,4 +635,4 @@ jobs:
           from: GitHub Security Bot <${{ secrets.MAIL_USERNAME }}>
           content_type: text/html
           html_body: file://email-report.html
-          attachments: ${{ env.ZIP_FILE }}
+          attachments: security-digest.html,${{ env.ZIP_FILE }}
