@@ -208,7 +208,6 @@ jobs:
         continue-on-error: true
         with:
           target: '${{ steps.check_target.outputs.clean_url }}/'
-          cmd_options: '-J report_json.json'
           fail_action: true
           allow_issue_writing: false
 
@@ -218,22 +217,20 @@ jobs:
           cp report_html.html report_md.md report_json.json out/_dynamic_web_scans/ 2>/dev/null || true
 
       # 工具 6：Ffuf (Fuzzing)
+      # 工具 6：Ffuf (Fuzzing)
+# 工具 6：Ffuf (Fuzzing)
       - name: Ffuf Fuzzing Scan
         if: steps.check_target.outputs.enabled == 'true'
+        env:
+            TARGET_URL: ${{ secrets.TARGET_URL }}
         run: |
-          curl -s https://raw.githubusercontent.com/danielmiessler/SecLists/master/Discovery/Web-Content/api-endpoints-top100.txt -o wordlist.txt
-          docker run --rm -v "${{ github.workspace }}:/v" \
-            ffuf/ffuf -w /v/wordlist.txt \
-            -u "${{ steps.check_target.outputs.clean_url }}/FUZZ" \
-            -o /v/fuzz-results.txt -of md || true
-          [ -f fuzz-results.txt ] && mv fuzz-results.txt out/_dynamic_web_scans/ || touch out/_dynamic_web_scans/fuzz-results.txt
-
-      - name: Upload Dynamic Reports
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: dynamic-web-scans
-          path: out/_dynamic_web_scans/
+            CLEAN_URL="${TARGET_URL%/}"
+            curl -sSL https://github.com/ffuf/ffuf/releases/download/v2.1.0/ffuf_2.1.0_linux_amd64.tar.gz -o ffuf.tar.gz
+            tar -xzf ffuf.tar.gz ffuf
+            chmod +x ffuf
+            curl -sSL https://raw.githubusercontent.com/danielmiessler/SecLists/master/Discovery/Web-Content/api-endpoints-top100.txt -o wordlist.txt
+            ./ffuf -w wordlist.txt -u "${CLEAN_URL}/FUZZ" -o fuzz-results.txt -of md || true
+            [ -f fuzz-results.txt ] && mv fuzz-results.txt out/_dynamic_web_scans/ || touch out/_dynamic_web_scans/fuzz-results.txt
 
   # ============================================================
   # 阶段 3：跨仓库汇总打包 + 生成邮件正文与可折叠交互网页 + 自动发送
