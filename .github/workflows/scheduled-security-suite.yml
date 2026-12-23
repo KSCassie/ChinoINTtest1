@@ -294,10 +294,15 @@ jobs:
               if not text:
                   return ""
               s = re.sub(r"\s+", " ", str(text)).strip()
-              parts = re.split(r"(?<!\be\.g)(?<!\bi\.e)(?<!\bv\d)(?<=[.!?])\s+(?=[A-Z0-9`\"])", s)
-              if len(parts) > 1 and len(parts[0]) < 90 and not any(
-                  w in parts[0].lower() for w in ["vulnerab", "attack", "allow", "bypass", "inject", "overwrit", "travers", "dos", "denial", "pollut", "execut", "leak", "xss", "csrf", "ssrf", "flaw", "bug", "prior to", "before", "affected", "issue", "crash", "exhaust"]
-              ):
+              raw_parts = re.split(r"(?<=[.!?])\s+(?=[A-Z0-9`\"])", s)
+              parts = []
+              for part in raw_parts:
+                  if parts and re.search(r"(?:\be\.g\.|\bi\.e\.|\bNode\.js|\bv?\d+\.\d+)$", parts[-1]):
+                      parts[-1] += " " + part
+                  else:
+                      parts.append(part)
+              vuln_kw = ["vulnerab", "attack", "allow", "bypass", "inject", "overwrit", "travers", "dos", "denial", "pollut", "execut", "leak", "xss", "csrf", "ssrf", "flaw", "bug", "prior to", "before", "affected", "issue", "crash", "exhaust", "disclos", "overflow", "craft", "expos", "arbitrary", "symlink", "unbounded", "improper", "race", "memory"]
+              if len(parts) > 1 and len(parts[0]) < 150 and not any(w in parts[0].lower() for w in vuln_kw):
                   return parts[1].strip()
               return parts[0].strip()
 
@@ -386,6 +391,8 @@ jobs:
                       for r in (json.loads((d / "trivy-results.json").read_text(encoding="utf-8") or "{}").get("Results") or []):
                           for v in (r.get("Vulnerabilities") or []):
                               title = (v.get("Title") or "").strip()
+                              if title.endswith(("...", "…")):
+                                  title = ""
                               add_cve(v.get("PkgName"), v.get("InstalledVersion"), v.get("FixedVersion", ""), r.get("Target", "-"), v.get("VulnerabilityID"), v.get("Severity"), title or v.get("Description", ""), is_title=bool(title))
                   except Exception:
                       pass
