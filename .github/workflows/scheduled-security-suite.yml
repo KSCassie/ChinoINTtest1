@@ -218,20 +218,21 @@ jobs:
 
       # 工具 6：Ffuf (Fuzzing)
       # 工具 6：Ffuf (Fuzzing)
-# 工具 6：Ffuf (Fuzzing)
+      # 工具 6：Ffuf (Fuzzing)
       - name: Ffuf Fuzzing Scan
         if: steps.check_target.outputs.enabled == 'true'
         env:
-            TARGET_URL: ${{ secrets.TARGET_URL }}
+          TARGET_URL: ${{ secrets.TARGET_URL }}
         run: |
-            CLEAN_URL="${TARGET_URL%/}"
-            curl -sSL https://github.com/ffuf/ffuf/releases/download/v2.1.0/ffuf_2.1.0_linux_amd64.tar.gz -o ffuf.tar.gz
-            tar -xzf ffuf.tar.gz ffuf
-            chmod +x ffuf
-            curl -sSL https://raw.githubusercontent.com/danielmiessler/SecLists/master/Discovery/Web-Content/api/api-endpoints.txt -o wordlist.txt
-            ./ffuf -w wordlist.txt -u "${CLEAN_URL}/FUZZ" -o fuzz-results.txt -of md || true
-            [ -f fuzz-results.txt ] && mv fuzz-results.txt out/_dynamic_web_scans/ || touch out/_dynamic_web_scans/fuzz-results.txt
-
+          CLEAN_URL="${TARGET_URL%/}"
+          curl -sSL https://github.com/ffuf/ffuf/releases/download/v2.1.0/ffuf_2.1.0_linux_amd64.tar.gz -o ffuf.tar.gz
+          tar -xzf ffuf.tar.gz ffuf
+          chmod +x ffuf
+          curl -sSL https://raw.githubusercontent.com/danielmiessler/SecLists/master/Discovery/Web-Content/api/api-endpoints.txt -o wordlist.txt
+          ./ffuf -w wordlist.txt -u "${CLEAN_URL}/FUZZ" -o fuzz-results.txt -of md || true
+          ./ffuf -w wordlist.txt -u "${CLEAN_URL}/FUZZ" -o fuzz-results.json -of json || true
+          [ -f fuzz-results.txt ] && mv fuzz-results.txt out/_dynamic_web_scans/ || touch out/_dynamic_web_scans/fuzz-results.txt
+          [ -f fuzz-results.json ] && mv fuzz-results.json out/_dynamic_web_scans/ || echo '{}' > out/_dynamic_web_scans/fuzz-results.json
   # ============================================================
   # 阶段 3：跨仓库汇总打包 + 生成邮件正文与可折叠交互网页 + 自动发送
   # ============================================================
@@ -466,16 +467,18 @@ jobs:
                   pass
 
           ffuf_items = []
-          if (dyn_dir / "fuzz-results.txt").exists():
+          if (dyn_dir / "fuzz-results.json").exists():
               try:
-                  for line in (dyn_dir / "fuzz-results.txt").read_text(encoding="utf-8", errors="ignore").splitlines():
-                      s = line.strip()
-                      if not s.startswith("|"):
-                          continue
-                      cols = [c.strip() for c in s.strip("|").split("|")]
-                      if len(cols) >= 6 and cols[0].upper() != "FUZZ" and not cols[0].startswith(":-") and not set(cols[0]) <= set("-: "):
-                          fuzz_word, furl, status_code, clen = cols[0], cols[1], cols[4], cols[5]
-                          ffuf_items.append({"path": "/" + fuzz_word.lstrip("/"), "url": furl, "status": status_code, "size": clen})
+                  fraw = json.loads((dyn_dir / "fuzz-results.json").read_text(encoding="utf-8") or "{}")
+                  for res in (fraw.get("results") or []):
+                      furl = str(res.get("url", ""))
+                      fpath = re.sub(r"^https?://[^/]+", "", furl) or "/"
+                      ffuf_items.append({
+                          "path": fpath,
+                          "url": furl,
+                          "status": str(res.get("status", "")),
+                          "size": str(res.get("length", "")),
+                      })
               except Exception:
                   pass
 
@@ -605,7 +608,7 @@ jobs:
               <h2 style="font-size:15px;font-weight:700;margin:20px 0 4px 0;">Priority Findings</h2>
               {action_cards}
 
-              <div style="margin-top:16px;font-size:11px;color:#57606a;"><strong>Web / API Scans (ZAP &amp; Ffuf):</strong> {dyn_note}</div>
+              {"" if dyn_ran else f'<div style="margin-top:16px;font-size:11px;color:#57606a;"><strong>Web / API Scans (ZAP &amp; Ffuf):</strong> {dyn_note}</div>'}
               <div style="margin-top:18px;"><a href="{html.escape(run_url)}" style="display:inline-block;background:#0969da;color:#ffffff;text-decoration:none;font-size:13px;font-weight:600;padding:9px 18px;border-radius:6px;">View Full Run &amp; Artifacts</a></div>
             </div>
           </body></html>"""
@@ -733,7 +736,7 @@ jobs:
             </div>
             {repo_blocks}
             {dynamic_card}
-            <div class="footer"><strong>Web / API Scans (OWASP ZAP &amp; Ffuf):</strong> {dyn_note}</div>
+            {"" if dyn_ran else f'<div class="footer"><strong>Web / API Scans (OWASP ZAP &amp; Ffuf):</strong> {dyn_note}</div>'}
           </div></body></html>"""
           Path("security-digest.html").write_text(digest_html, encoding="utf-8")
           EOF
