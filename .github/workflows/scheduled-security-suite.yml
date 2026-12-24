@@ -225,6 +225,12 @@ jobs:
           TARGET_URL: ${{ secrets.TARGET_URL }}
         run: |
           CLEAN_URL="${TARGET_URL%/}"
+          HTTP_CODE=$(curl -sS -k --max-time 10 -o /dev/null -w "%{http_code}" "${CLEAN_URL}" || echo "000")
+          if [ "$HTTP_CODE" = "000" ] || [ "$HTTP_CODE" -ge 502 ]; then
+            echo "UNREACHABLE (HTTP ${HTTP_CODE})" > out/_dynamic_web_scans/ffuf_status.txt
+          else
+            echo "OK (HTTP ${HTTP_CODE})" > out/_dynamic_web_scans/ffuf_status.txt
+          fi
           curl -sSL https://github.com/ffuf/ffuf/releases/download/v2.1.0/ffuf_2.1.0_linux_amd64.tar.gz -o ffuf.tar.gz
           tar -xzf ffuf.tar.gz ffuf
           chmod +x ffuf
@@ -466,24 +472,27 @@ jobs:
               except Exception:
                   pass
 
-          ffuf_items = []
-          if (dyn_dir / "fuzz-results.json").exists():
-              try:
-                  fraw = json.loads((dyn_dir / "fuzz-results.json").read_text(encoding="utf-8") or "{}")
-                  for res in (fraw.get("results") or []):
-                      furl = str(res.get("url", ""))
-                      fpath = re.sub(r"^https?://[^/]+", "", furl) or "/"
-                      ffuf_items.append({
-                          "path": fpath,
-                          "url": furl,
-                          "status": str(res.get("status", "")),
-                          "size": str(res.get("length", "")),
-                      })
-              except Exception:
-                  pass
+            ffuf_items = []
+                    if (dyn_dir / "fuzz-results.json").exists():
+                        try:
+                            fraw = json.loads((dyn_dir / "fuzz-results.json").read_text(encoding="utf-8", errors="ignore") or "{}")
+                            for item in (fraw.get("results") or []):
+                                furl = str(item.get("url", ""))
+                                fpath = re.sub(r"^https?://[^/]+", "", furl) or "/"
+                                ffuf_items.append({
+                                    "path": fpath,
+                                    "url": furl,
+                                    "status": str(item.get("status", "")),
+                                    "size": str(item.get("length", "")),
+                                })
+                        except Exception as e:
+                            print("FFUF JSON parse error:", e)
 
           dyn_enabled = (dyn_dir / "dyn_enabled.txt").exists()
-          dyn_ran = (dyn_dir / "report_html.html").exists() or (dyn_dir / "report_json.json").exists() or bool(ffuf_items)
+          zap_ok = (dyn_dir / "report_json.json").exists()
+          ffuf_status_txt = (dyn_dir / "ffuf_status.txt").read_text(encoding="utf-8", errors="ignore").strip() if (dyn_dir / "ffuf_status.txt").exists() else ""
+          ffuf_ok = (dyn_dir / "fuzz-results.json").exists() and ffuf_status_txt.startswith("OK")
+          dyn_ran = zap_ok or ffuf_ok
           zap_total = sum(len(v) for v in zap_by_sev.values())
           zap_hi = len(zap_by_sev["High"])
           zap_med = len(zap_by_sev["Medium"])
@@ -555,7 +564,7 @@ jobs:
                   pill(f"{cnt} {lbl}", fg, bg)
                   for lbl, cnt, fg, bg in [("High", zap_hi, "#cf222e", "#ffebe9"), ("Medium", zap_med, "#9a6700", "#fff8c5"), ("Low", zap_low, "#57606a", "#eaeef2")]
                   if cnt
-              ) or pill("Clean", "#116329", "#dafbe1")
+              ) or (pill("Clean", "#116329", "#dafbe1") if zap_ok else pill("Scan Failed / Unreachable", "#cf222e", "#ffebe9"))
               top_zap = []
               for zsev in ["High", "Medium", "Low", "Informational"]:
                   for it in zap_by_sev[zsev]:
@@ -563,7 +572,8 @@ jobs:
               z_list = "".join(f'<li style="margin-bottom:3px;"><code>{html.escape(it["name"])}</code> <span style="color:#57606a;">({html.escape(zsev)} &middot; {html.escape(it["loc"])})</span></li>' for zsev, it in top_zap[:3])
               z_block = f'<div style="margin-top:8px;font-size:12px;"><strong>OWASP ZAP ({zap_total}):</strong> {z_badges}' + (f'<ul style="margin:4px 0 0 0;padding-left:18px;">{z_list}</ul>' if z_list else '') + '</div>'
               f_list = "".join(f'<li style="margin-bottom:2px;"><code>{html.escape(it["path"])}</code> <span style="color:#57606a;">(HTTP {html.escape(it["status"])})</span></li>' for it in ffuf_items[:3])
-              f_block = f'<div style="margin-top:8px;padding-top:8px;border-top:1px solid #eaeef2;font-size:12px;"><strong>Ffuf API Discovery ({len(ffuf_items)} endpoints):</strong>' + (f'<ul style="margin:4px 0 0 0;padding-left:18px;">{f_list}</ul>' if f_list else ' <span style="color:#57606a;">0 matching paths</span>') + '</div>'
+              f_empty = ' <span style="color:#57606a;">0 matching paths</span>' if ffuf_ok else (' ' + pill("Failed / " + (ffuf_status_txt or "Unreachable"), "#cf222e", "#ffebe9"))
+              f_block = f'<div style="margin-top:8px;padding-top:8px;border-top:1px solid #eaeef2;font-size:12px;"><strong>Ffuf API Discovery ({len(ffuf_items)} endpoints):</strong>' + (f'<ul style="margin:4px 0 0 0;padding-left:18px;">{f_list}</ul>' if f_list else f_empty) + '</div>'
               tgt_right = f'<code>{html.escape(zap_target)}</code>' if zap_target else 'Dynamic Target'
               action_cards += f"""
               <div style="border:1px solid #d0d7de;border-radius:8px;padding:14px 16px;margin-top:14px;">
@@ -667,8 +677,8 @@ jobs:
 
           dynamic_card = ""
           if dyn_ran:
-              zap_badge = pill(f"{zap_hi} High / {zap_med} Med", "#cf222e" if zap_hi else "#9a6700", "#ffebe9" if zap_hi else "#fff8c5") if (zap_hi or zap_med) else (pill(f"{zap_total} Low/Info", "#57606a", "#eaeef2") if zap_total else pill("Clean", "#116329", "#dafbe1"))
-              ffuf_badge = pill(f"{len(ffuf_items)} endpoints", "#0969da", "#ddf4ff") if ffuf_items else pill("0 found", "#116329", "#dafbe1")
+              zap_badge = pill("Scan Failed / Unreachable", "#cf222e", "#ffebe9") if not zap_ok else (pill(f"{zap_hi} High / {zap_med} Med", "#cf222e" if zap_hi else "#9a6700", "#ffebe9" if zap_hi else "#fff8c5") if (zap_hi or zap_med) else (pill(f"{zap_total} Low/Info", "#57606a", "#eaeef2") if zap_total else pill("Clean", "#116329", "#dafbe1")))
+              ffuf_badge = pill("Failed / Unreachable", "#cf222e", "#ffebe9") if not ffuf_ok else (pill(f"{len(ffuf_items)} endpoints", "#0969da", "#ddf4ff") if ffuf_items else pill("0 found", "#116329", "#dafbe1"))
               if zap_total:
                   z_layers = ""
                   for zsev, zsty in [("High", ("#cf222e", "#ffebe9", "#ff8182")), ("Medium", ("#9a6700", "#fff8c5", "#d4a72c")), ("Low", ("#57606a", "#eaeef2", "#d0d7de")), ("Informational", ("#0969da", "#ddf4ff", "#54aeff"))]:
@@ -680,13 +690,13 @@ jobs:
                       z_layers += f'<details class="sev-layer" style="border-left:4px solid {bdr};"><summary class="sev-summary" style="background:{bg}55;">{pill(zsev, fg, bg)} <span class="sev-meta">{len(zitems)} alert(s)</span><span class="right-group hint">Click &#9656; to expand</span></summary><div class="sev-body">{zrows}</div></details>'
                   zap_sec = f'<details class="section"><summary class="section-header"><span>1. Web Vulnerability Scan (DAST — OWASP ZAP)</span><span class="muted">{zap_total} alert(s)</span><span class="right-group">{zap_badge}</span></summary><div class="section-body">{z_layers}</div></details>'
               else:
-                  zap_sec = f'<div class="section clean-section"><div class="section-header"><span>1. Web Vulnerability Scan (DAST — OWASP ZAP)</span><span class="right-group">{pill("Clean", "#116329", "#dafbe1")}</span></div></div>'
+                  zap_sec = f'<div class="section clean-section"><div class="section-header"><span>1. Web Vulnerability Scan (DAST — OWASP ZAP)</span><span class="right-group">{zap_badge}</span></div></div>'
 
               if ffuf_items:
                   frows = "".join(f'<div class="item-row"><code>{html.escape(it["path"])}</code> <span class="pkg-loc">HTTP {html.escape(it["status"])} &middot; {html.escape(it["size"])} bytes</span><div class="desc">{html.escape(it["url"])}</div></div>' for it in ffuf_items)
                   ffuf_sec = f'<details class="section"><summary class="section-header"><span>2. API Endpoint Discovery (Fuzzing — Ffuf)</span><span class="muted">{len(ffuf_items)} live endpoint(s)</span><span class="right-group">{ffuf_badge}</span></summary><div class="section-body"><details class="sev-layer" style="border-left:4px solid #54aeff;"><summary class="sev-summary" style="background:#ddf4ff55;">{pill("FOUND", "#0969da", "#ddf4ff")} <span class="sev-meta">{len(ffuf_items)} accessible path(s)</span><span class="right-group hint">Click &#9656; to expand</span></summary><div class="sev-body">{frows}</div></details></div></details>'
               else:
-                  ffuf_sec = f'<div class="section clean-section"><div class="section-header"><span>2. API Endpoint Discovery (Fuzzing — Ffuf)</span><span class="right-group">{pill("0 endpoints found", "#116329", "#dafbe1")}</span></div></div>'
+                  ffuf_sec = f'<div class="section clean-section"><div class="section-header"><span>2. API Endpoint Discovery (Fuzzing — Ffuf)</span><span class="right-group">{ffuf_badge}</span></div></div>'
 
               tgt_lbl = f'<span class="muted">Target: {html.escape(zap_target)}</span>' if zap_target else ""
               dynamic_card = f'<details class="repo-card"><summary class="repo-header"><span class="repo-title" style="color:#6e40c9;">Web / API Dynamic Scans (OWASP ZAP &amp; Ffuf)</span>{tgt_lbl}<span class="right-group">{zap_badge} {ffuf_badge}</span></summary><div class="repo-body">{zap_sec}{ffuf_sec}</div></details>'
@@ -752,6 +762,6 @@ jobs:
           subject: "[Cybersecurity Digest] Multi-Repo Scheduled Scan Summary"
           to: ${{ secrets.MAIL_TO }}
           from: GitHub Security Bot <${{ secrets.MAIL_USERNAME }}>
-          content_type: text/html
+          
           html_body: file://email-report.html
           attachments: security-digest.html
