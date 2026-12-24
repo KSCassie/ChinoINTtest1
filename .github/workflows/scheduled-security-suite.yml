@@ -19,6 +19,7 @@ jobs:
     outputs:
       repos: ${{ steps.fetch.outputs.repos }}
       public_repos: ${{ steps.fetch.outputs.public_repos }}
+      scan_started: ${{ steps.fetch.outputs.scan_started }}
     steps:
       - name: Fetch All Non-Archived Repositories
         id: fetch
@@ -28,8 +29,9 @@ jobs:
           TARGET_OWNER: ${{ vars.TARGET_OWNER || github.repository_owner }}
         run: |
           python3 - << 'EOF'
-          import json, os, urllib.request, urllib.error
+          import json, os, time, urllib.request, urllib.error
 
+          scan_started = int(time.time())
           owner = os.environ["TARGET_OWNER"].strip()
           pat = os.environ.get("GH_PAT", "").strip()
           token = pat or os.environ.get("DEFAULT_TOKEN", "").strip()
@@ -78,6 +80,7 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
               f.write(f"repos={json.dumps(repos)}\n")
               f.write(f"public_repos={json.dumps(sorted(set(public_repos)))}\n")
+              f.write(f"scan_started={scan_started}\n")
           EOF
 
   # ============================================================
@@ -532,12 +535,15 @@ jobs:
           path: ${{ env.ZIP_FILE }}
 
       - name: Generate Intuitive HTML Digest Email
+        id: digest
         env:
+          SCAN_STARTED: ${{ needs.discover_repos.outputs.scan_started }}
           ZAP_HAS_ALERTS: ${{ needs.dynamic_scans.outputs.zap_alerts }}
         run: |
           python3 - << 'EOF'
           import json, os, html, re
           from collections import defaultdict, Counter
+          from datetime import datetime, timedelta, timezone
           from pathlib import Path
 
           run_url = f"{os.environ.get('GITHUB_SERVER_URL','https://github.com')}/{os.environ.get('GITHUB_REPOSITORY','')}/actions/runs/{os.environ.get('GITHUB_RUN_ID','')}"
@@ -1065,13 +1071,22 @@ jobs:
               return pill(f"CodeQL {state}", *color)
 
           # 输出 1：精简版邮件正文 (email-report.html)
+          started = datetime.fromtimestamp(int(os.environ["SCAN_STARTED"]), timezone(timedelta(hours=8)))
+          scan_date = f"{started:%b} {started.day}, {started.year}"
+          report_type = "Weekly Security Report" if os.environ.get("GITHUB_EVENT_NAME") == "schedule" else "Security Scan Report"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"subject=[Cybersecurity Digest] {report_type} | {scan_date}", file=output)
+          owner = html.escape(repos_data[0]["name"].split("/", 1)[0])
+          repo_count = "1 repository" if total_repos == 1 else f"{total_repos} repositories"
+          server = os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
           summary_rows = ""
           action_cards = ""
           for r in repos_data:
               sca_cell, sg_cell, ck_cell = summary_badges(r)
+              repo_link = f'<a href="{html.escape(server + "/" + r["name"])}" style="color:#0969da;text-decoration:none;">{html.escape(r["name"])}</a>'
               summary_rows += f"""
               <tr>
-                <td style="padding:9px 10px;border-bottom:1px solid #eaeef2;font-weight:600;color:#24292f;">{html.escape(r['name'])}</td>
+                <td style="padding:9px 10px;border-bottom:1px solid #eaeef2;font-weight:600;color:#24292f;">{repo_link}</td>
                 <td style="padding:9px 10px;border-bottom:1px solid #eaeef2;text-align:center;">{sca_cell}</td>
                 <td style="padding:9px 10px;border-bottom:1px solid #eaeef2;text-align:center;">{sg_cell}<br>{codeql_badge(r)}</td>
                 <td style="padding:9px 10px;border-bottom:1px solid #eaeef2;text-align:center;">{ck_cell}</td>
@@ -1095,7 +1110,7 @@ jobs:
                     <td style="padding:7px 6px;border-top:1px solid #eaeef2;text-align:right;vertical-align:middle;">{sev_badges}</td>
                   </tr>"""
 
-              extra_deps = f'<div style="font-size:11px;color:#0969da;margin-top:6px;">+ {len(r["top_deps"])-5} more packages — open attached <code>security-digest.html</code> to expand all</div>' if len(r["top_deps"]) > 5 else ""
+              extra_deps = f'<div style="font-size:11px;color:#0969da;margin-top:6px;">+ {len(r["top_deps"])-5} more packages</div>' if len(r["top_deps"]) > 5 else ""
               dep_block = f'<div style="margin-top:10px;"><div style="font-size:12px;font-weight:700;margin-bottom:4px;">Dependencies (Top priority)</div><table cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;">{dep_rows}</table>{extra_deps}</div>' if dep_rows else ""
 
               sg_items_html = "".join(
@@ -1116,8 +1131,8 @@ jobs:
               action_cards += f"""
               <div style="border:1px solid #d0d7de;border-radius:8px;padding:14px 16px;margin-top:14px;">
                 <table cellpadding="0" cellspacing="0" border="0" style="width:100%;"><tr>
-                  <td style="font-size:15px;font-weight:700;color:#0969da;">&#9888;&#65039; {html.escape(r['name'])}</td>
-                  <td style="text-align:right;font-size:11px;color:#57606a;">ZIP: <code>reports/{html.escape(r['slug'])}/</code></td>
+                  <td style="font-size:15px;font-weight:700;color:#0969da;">&#9888;&#65039; {repo_link}</td>
+                  <td style="text-align:right;font-size:11px;color:#57606a;">Artifact path: <code>reports/{html.escape(r['slug'])}/</code></td>
                 </tr></table>
                 {dep_block}{sg_block}{ql_block}{ck_block}
               </div>"""
@@ -1155,7 +1170,7 @@ jobs:
           <html><body style="margin:0;padding:20px;background:#ffffff;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;color:#24292f;">
             <div style="max-width:720px;margin:0 auto;">
               <h1 style="font-size:20px;font-weight:700;margin:0 0 4px 0;">Cybersecurity Digest</h1>
-              <p style="font-size:12px;color:#57606a;margin:0 0 16px 0;">Interactive report attached: <code>security-digest.html</code> (open in browser to expand all details) | Raw logs archived in GitHub Actions below</p>
+              <p style="font-size:12px;color:#57606a;margin:0 0 16px 0;">{owner} &middot; {repo_count} scanned &middot; Scan started {scan_date} at {started:%H:%M} (UTC+8)</p>
 
               <table cellpadding="0" cellspacing="0" border="0" style="width:100%;margin-bottom:16px;"><tr>
                 <td style="width:33%;padding:10px;background:#f6f8fa;border:1px solid #d0d7de;border-radius:6px;text-align:center;">
@@ -1184,6 +1199,7 @@ jobs:
 
               {"" if dyn_ran else f'<div style="margin-top:16px;font-size:11px;color:#57606a;"><strong>Web / API Scans (ZAP &amp; Ffuf):</strong> {dyn_note}</div>'}
               <div style="margin-top:18px;"><a href="{html.escape(run_url)}" style="display:inline-block;background:#0969da;color:#ffffff;text-decoration:none;font-size:13px;font-weight:600;padding:9px 18px;border-radius:6px;">View Full Run &amp; Artifacts</a></div>
+              <p style="font-size:12px;color:#57606a;margin:12px 0 0;">Open the attached <code>security-digest.html</code> in a browser for full details. Download raw reports from GitHub Actions.</p>
             </div>
           </body></html>"""
           Path("email-report.html").write_text(email_html, encoding="utf-8")
@@ -1665,7 +1681,7 @@ jobs:
           secure: true # 端口 465 填 true；端口 587 填 false
           username: ${{ secrets.MAIL_USERNAME }}
           password: ${{ secrets.MAIL_PASSWORD }}
-          subject: "[Cybersecurity Digest] Multi-Repo Scheduled Scan Summary"
+          subject: ${{ steps.digest.outputs.subject }}
           to: ${{ secrets.MAIL_TO }}
           from: GitHub Security Bot <${{ secrets.MAIL_USERNAME }}>
 
