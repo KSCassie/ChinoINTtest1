@@ -18,6 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       repos: ${{ steps.fetch.outputs.repos }}
+      public_repos: ${{ steps.fetch.outputs.public_repos }}
     steps:
       - name: Fetch All Non-Archived Repositories
         id: fetch
@@ -44,7 +45,7 @@ jobs:
           info = api_get(f"https://api.github.com/users/{owner}")
           is_org = info.get("type") == "Organization"
 
-          repos = []
+          repos, public_repos = [], []
           page = 1
           while True:
               if is_org:
@@ -66,6 +67,8 @@ jobs:
                       continue
                   if not r.get("archived") and r.get("size", 0) > 0:
                       repos.append(r["full_name"])
+                      if r.get("private") is False and r.get("visibility", "public") == "public":
+                          public_repos.append(r["full_name"])
               if len(batch) < 100:
                   break
               page += 1
@@ -74,16 +77,20 @@ jobs:
           print(f"Discovered {len(repos)} repositories under {owner}: {repos}")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
               f.write(f"repos={json.dumps(repos)}\n")
+              f.write(f"public_repos={json.dumps(sorted(set(public_repos)))}\n")
           EOF
 
   # ============================================================
-  # 阶段 1：对自动发现的所有仓库并行执行 4 项代码/配置/依赖扫描
+  # 阶段 1：对自动发现的所有仓库并行执行代码、配置和依赖扫描
   # ============================================================
   scan_repos:
     name: "1. Scan ${{ matrix.repo }}"
     needs: discover_repos
     if: needs.discover_repos.outputs.repos != '[]'
     runs-on: ubuntu-latest
+    env:
+      PUBLIC_REPO: ${{ contains(fromJSON(needs.discover_repos.outputs.public_repos), matrix.repo) && 'true' || 'false' }}
+      TARGET_REPO: ${{ matrix.repo }}
     strategy:
       fail-fast: false
       max-parallel: 5
@@ -93,49 +100,55 @@ jobs:
       - name: Prepare Safe Repo Name
         id: meta
         run: |
-          SLUG=$(echo "${{ matrix.repo }}" | tr '/' '__')
-          echo "slug=$SLUG" >> $GITHUB_OUTPUT
+          SLUG=$(echo "$TARGET_REPO" | tr '/' '_')
+          echo "slug=$SLUG" >> "$GITHUB_OUTPUT"
+          dest=$(mktemp -d "$RUNNER_TEMP/static-XXXXXX")
+          echo "dir=$dest" >> "$GITHUB_OUTPUT"
+          echo "REPORT_DIR=$dest" >> "$GITHUB_ENV"
+          # 输出和退出码都在源码树外，保留每种格式的真实退出码。
+          cat > "$RUNNER_TEMP/record-scan.sh" <<'SH'
+          record_scan() {
+            local tool=$1 fmt=$2 rc=0
+            shift 2
+            "$@" > "$REPORT_DIR/$tool-results.$fmt" || rc=$?
+            printf '%s\n' "$rc" > "$REPORT_DIR/$tool.$fmt.rc"
+          }
+          SH
 
       - name: Checkout Target Repository
         uses: actions/checkout@v4
         with:
           repository: ${{ matrix.repo }}
+          persist-credentials: false
           token: ${{ secrets.GH_PAT || github.token }}
 
       # 工具 1：Semgrep (SAST)
       - name: Run Semgrep Scan
         run: |
-          docker run --rm -v "${{ github.workspace }}:/src" semgrep/semgrep \
-            semgrep scan --config=auto --text --output=/src/semgrep-results.txt || true
-          docker run --rm -v "${{ github.workspace }}:/src" semgrep/semgrep \
-            semgrep scan --config=auto --json --output=/src/semgrep-results.json || true
-          [ -f semgrep-results.txt ] || touch semgrep-results.txt
-          [ -f semgrep-results.json ] || echo '{}' > semgrep-results.json
+          source "$RUNNER_TEMP/record-scan.sh"
+          cmd=(docker run --rm -v "$GITHUB_WORKSPACE:/src" semgrep/semgrep semgrep scan --config=auto)
+          record_scan semgrep txt "${cmd[@]}" --text
+          record_scan semgrep json "${cmd[@]}" --json 2> "$RUNNER_TEMP/semgrep.log"
+          cat "$RUNNER_TEMP/semgrep.log" >&2
+          # 部分 Semgrep 版本只在命令行摘要中提供忽略文件和超大文件计数。
+          sed -nE 's/^.*Files (larger than|matching) .*: ([0-9]+).*$/\2/p' \
+            "$RUNNER_TEMP/semgrep.log" > "$REPORT_DIR/semgrep-skips.txt"
 
-      # 工具 2：Trivy Filesystem Scanner (SAST / Vuln)
+      # 工具 2：Trivy Filesystem Scanner
       - name: Install Trivy Native CLI
+        id: trivy_setup
+        continue-on-error: true
         uses: aquasecurity/setup-trivy@v0.2.6
         with:
           version: 'latest'
 
       - name: Run Trivy Scan
+        if: steps.trivy_setup.outcome == 'success'
         run: |
-          trivy fs . \
-            --scanners vuln \
-            --severity MEDIUM,HIGH,CRITICAL \
-            --timeout 20m \
-            --parallel 1 \
-            --format table \
-            --output trivy-results.txt || true
-          trivy fs . \
-            --scanners vuln \
-            --severity MEDIUM,HIGH,CRITICAL \
-            --timeout 20m \
-            --parallel 1 \
-            --format json \
-            --output trivy-results.json || true
-          [ -f trivy-results.txt ] || touch trivy-results.txt
-          [ -f trivy-results.json ] || echo '{}' > trivy-results.json
+          source "$RUNNER_TEMP/record-scan.sh"
+          args=(fs . --scanners vuln --severity MEDIUM,HIGH,CRITICAL --timeout 20m --parallel 1)
+          record_scan trivy txt trivy "${args[@]}" --format table
+          record_scan trivy json trivy "${args[@]}" --format json
 
       # 工具 3：Checkov (IaC)
       - name: Set up Python
@@ -144,34 +157,162 @@ jobs:
           python-version: '3.11'
 
       - name: Install & Run Checkov
+        continue-on-error: true
         run: |
+          source "$RUNNER_TEMP/record-scan.sh"
           pip install -q checkov
-          checkov -d . --output cli > checkov-results.txt || true
-          checkov -d . --output json > checkov-results.json || true
-          [ -f checkov-results.txt ] || touch checkov-results.txt
-          [ -f checkov-results.json ] || echo '{}' > checkov-results.json
+          record_scan checkov txt checkov -d . --output cli
+          record_scan checkov json checkov -d . --output json
 
-      # 工具 4：Syft & Grype (SCA)
-      - name: Run Grype Scan
+      # Syft 只生成一份清单。Grype JSON、任务表格和邮件均来自同一次分析。
+      - name: Generate Syft SBOM
+        id: syft
+        continue-on-error: true
+        uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: syft-json
+          output-file: ${{ runner.temp }}/syft.json
+          upload-artifact: false
+          upload-release-assets: false
+          dependency-snapshot: false
+
+      - name: Validate software inventory
+        id: inventory
+        if: steps.syft.outcome == 'success'
+        continue-on-error: true
         run: |
-          curl -sSfL https://raw.githubusercontent.com/anchore/grype/main/install.sh | sh -s -- -b /usr/local/bin
-          grype dir:. -o table > grype-results.txt || true
-          grype dir:. -o json > grype-results.json || true
-          [ -f grype-results.txt ] || touch grype-results.txt
-          [ -f grype-results.json ] || echo '{}' > grype-results.json
+          python3 - << 'EOF'
+          import json, os, shutil
+          from pathlib import Path
+          file = Path(os.environ["RUNNER_TEMP"]) / "syft.json"
+          packages = json.loads(file.read_text(encoding="utf-8"))["artifacts"]
+          if not isinstance(packages, list) or not all(isinstance(p, dict) and p.get("name") for p in packages):
+              raise SystemExit("::error::Invalid Syft SBOM")
+          if os.environ["PUBLIC_REPO"] == "true":
+              shutil.copyfile(file, Path(os.environ["REPORT_DIR"]) / "sbom.syft.json")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"packages={len(packages)}", file=output)
+          EOF
+
+      - name: Run Grype Scan
+        id: grype
+        if: steps.inventory.outcome == 'success'
+        continue-on-error: true
+        uses: anchore/scan-action@v7
+        with:
+          sbom: ${{ runner.temp }}/syft.json
+          fail-build: false
+          output-format: json
+          output-file: ${{ steps.meta.outputs.dir }}/grype-results.json
+
+      - name: Record Grype table
+        if: steps.grype.outcome == 'success'
+        continue-on-error: true
+        run: |
+          python3 - << 'EOF'
+          import json, os
+          from pathlib import Path
+          dest = Path(os.environ["REPORT_DIR"])
+          matches = json.loads((dest / "grype-results.json").read_text(encoding="utf-8"))["matches"]
+          if not isinstance(matches, list):
+              raise SystemExit("::error::Invalid Grype report")
+          table = [("NAME", "INSTALLED", "FIXED-IN", "VULNERABILITY", "SEVERITY")]
+          for m in matches:
+              a, v = m["artifact"], m["vulnerability"]
+              fixes = (v.get("fix") or {}).get("versions") or []
+              table.append((a["name"], a["version"], ", ".join(fixes) or "-", v["id"], v.get("severity", "Unknown")))
+          table = [[" ".join(str(value).split()) for value in row] for row in table]
+          widths = [max(map(len, col)) for col in zip(*table)]
+          text = "\n".join("  ".join(value.ljust(width) for value, width in zip(row, widths)) for row in table)
+          text += f"\n{len(matches)} Grype match(es)\n"
+          (dest / "grype-results.txt").write_text(text, encoding="utf-8")
+          if os.environ["PUBLIC_REPO"] == "true":
+              for line in text.splitlines():
+                  print("| " + line)
+          else:
+              print(f"{len(matches)} Grype match(es). Package table omitted for private repository.")
+          for fmt in ("txt", "json"):
+              (dest / f"grype.{fmt}.rc").write_text("0\n")
+          EOF
+
+      # CodeQL 按当前检出的公开仓库逐语言分析。不会向主仓库的 Security 页面上传其他仓库结果。
+      - name: Set up CodeQL CLI
+        id: codeql
+        if: env.PUBLIC_REPO == 'true'
+        continue-on-error: true
+        uses: github/codeql-action/setup-codeql@v4
+
+      - name: Analyze checked-out public sources with CodeQL
+        env:
+          CODEQL_BIN: ${{ steps.codeql.outputs.codeql-path }}
+          CODEQL_SETUP: ${{ steps.codeql.outcome }}
+          PACKAGE_COUNT: ${{ steps.inventory.outputs.packages }}
+        run: |
+          python3 - << 'EOF'
+          import json, os, subprocess
+          from pathlib import Path
+          dest = Path(os.environ["REPORT_DIR"])
+          work = Path(os.environ["RUNNER_TEMP"])
+          public = os.environ["PUBLIC_REPO"] == "true"
+          sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          count = os.environ.get("PACKAGE_COUNT", "")
+          states = {}
+          if public:
+              extensions = {
+                  "javascript": "js jsx ts tsx mjs cjs mts cts", "python": "py pyw",
+                  "ruby": "rb", "cpp": "c cc cpp cxx h hpp", "csharp": "cs",
+                  "java": "java", "rust": "rs", "go": "go", "kotlin": "kt kts", "swift": "swift",
+              }
+              languages = set()
+              mapping = {f".{ext}": lang for lang, exts in extensions.items() for ext in exts.split()}
+              for path in subprocess.check_output(["git", "ls-files", "-z"]).decode("utf-8", "replace").split("\0"):
+                  file = Path(path)
+                  if file.suffix.lower() in mapping:
+                      languages.add(mapping[file.suffix.lower()])
+                  if file.suffix in (".yaml", ".yml") and (file.parent.as_posix() == ".github/workflows" or file.stem == "action"):
+                      languages.add("actions")
+              cli = os.environ.get("CODEQL_BIN")
+              for lang in sorted(languages):
+                  if lang in ("go", "kotlin", "swift"):
+                      states[lang] = "Build required"
+                      continue
+                  states[lang] = "Scan Failed"
+                  if not cli or os.environ["CODEQL_SETUP"] != "success":
+                      continue
+                  db = str(work / f"ql-db-{lang}")
+                  sarif = str(dest / f"codeql-{lang}.sarif")
+                  try:
+                      subprocess.run([cli, "database", "create", db, f"--language={lang}", "--build-mode=none",
+                                      "--source-root=.", "--threads=2"], check=True)
+                      subprocess.run([cli, "database", "analyze", db, "--format=sarifv2.1.0",
+                                      f"--output={sarif}", "--threads=2"], check=True)
+                      states[lang] = "Complete"
+                  except (OSError, subprocess.CalledProcessError):
+                      print(f"::warning::CodeQL did not complete for {lang}")
+          meta = {"commit": sha, "public": public, "codeql": states, "packages": int(count) if count else None}
+          (dest / "scan-meta.json").write_text(json.dumps(meta), encoding="utf-8")
+          EOF
 
       - name: Collect Repo Reports
         run: |
-          mkdir -p "out/${{ steps.meta.outputs.slug }}"
-          echo "${{ matrix.repo }}" > "out/${{ steps.meta.outputs.slug }}/repo_name.txt"
-          mv semgrep-results.* trivy-results.* checkov-results.* grype-results.* "out/${{ steps.meta.outputs.slug }}/"
+          echo "$TARGET_REPO" > "$REPORT_DIR/repo_name.txt"
+          for tool in semgrep trivy checkov grype; do
+            for fmt in txt json; do
+              rc="$REPORT_DIR/$tool.$fmt.rc"
+              if [ ! -s "$rc" ]; then
+                echo "::warning::$tool $fmt did not complete."
+                echo "125" > "$rc"
+              fi
+            done
+          done
 
       - name: Upload Repo Scan Reports
-        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: repo-report-${{ steps.meta.outputs.slug }}
-          path: out/${{ steps.meta.outputs.slug }}/
+          path: ${{ steps.meta.outputs.dir }}/
+          if-no-files-found: error
 
   # ============================================================
   # 阶段 2：动态扫描（工具 5 OWASP ZAP + 工具 6 Ffuf）
@@ -179,6 +320,8 @@ jobs:
   dynamic_scans:
     name: "2. Dynamic Scans (OWASP ZAP & Ffuf)"
     runs-on: ubuntu-latest
+    outputs:
+      zap_alerts: ${{ steps.zap_report.outputs.has_alerts }}
     permissions:
       contents: read
       issues: write
@@ -191,7 +334,7 @@ jobs:
           mkdir -p out/_dynamic_web_scans
           CLEAN_URL="${TARGET_URL%/}"
           if [ -n "$CLEAN_URL" ]; then
-            chmod 777 "${{ github.workspace }}"
+            chmod 777 "$GITHUB_WORKSPACE"
             echo "enabled=true" >> $GITHUB_OUTPUT
             echo "clean_url=$CLEAN_URL" >> $GITHUB_OUTPUT
             echo "enabled" > out/_dynamic_web_scans/dyn_enabled.txt
@@ -203,8 +346,10 @@ jobs:
 
       # 工具 5：OWASP ZAP (DAST)
       - name: ZAP Baseline Scan
+        id: zap
         if: steps.check_target.outputs.enabled == 'true'
         uses: zaproxy/action-baseline@v0.15.0
+        # 仅延后失败判定，先保留报告。下方会检查原始 outcome 和归档中的告警。
         continue-on-error: true
         with:
           target: '${{ steps.check_target.outputs.clean_url }}/'
@@ -254,13 +399,54 @@ jobs:
           path: out/_dynamic_web_scans/
           if-no-files-found: error
 
+      - name: Validate archived ZAP report
+        id: zap_report
+        if: steps.check_target.outputs.enabled == 'true'
+        env:
+          ZAP_OUTCOME: ${{ steps.zap.outcome }}
+        run: |
+          python3 - << 'EOF'
+          import json, os
+          from pathlib import Path
+
+          try:
+              report = Path("out/_dynamic_web_scans/report_json.json")
+              sites = json.loads(report.read_text(encoding="utf-8"))["site"]
+              if not isinstance(sites, list) or not sites:
+                  raise ValueError
+              count = 0
+              for site in sites:
+                  alerts = site["alerts"]
+                  if not isinstance(alerts, list) or not all(isinstance(a, dict) and a.get("name") for a in alerts):
+                      raise ValueError
+                  count += len(alerts)
+          except (OSError, ValueError, KeyError, TypeError):
+              raise SystemExit("::error::Missing or invalid ZAP report. Email suppressed.")
+          if not count and os.environ["ZAP_OUTCOME"] != "success":
+              raise SystemExit("::error::ZAP did not complete successfully. Email suppressed.")
+          print(f"ZAP report contains {count} alert(s).")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"has_alerts={str(count > 0).lower()}", file=output)
+          EOF
+
+      - name: Fail dynamic checks on ZAP alerts
+        if: steps.zap_report.outputs.has_alerts == 'true'
+        run: |
+          echo "::error::ZAP reported alerts. See the archived report and security digest."
+          exit 1
+
   # ============================================================
   # 阶段 3：跨仓库汇总打包 + 生成邮件正文与可折叠交互网页 + 自动发送
   # ============================================================
   send_consolidated_report:
     name: "3. Bundle Reports & Send Digest Email"
     needs: [discover_repos, scan_repos, dynamic_scans]
-    if: ${{ !cancelled() && needs.discover_repos.result == 'success' && needs.scan_repos.result == 'success' && needs.dynamic_scans.result == 'success' }}
+    # 仅为已成功归档且确认存在 ZAP 告警的失败放行汇总。
+    if: >-
+      ${{ !cancelled() && needs.discover_repos.result == 'success' &&
+          needs.scan_repos.result == 'success' &&
+          (needs.dynamic_scans.result == 'success' ||
+           (needs.dynamic_scans.result == 'failure' && needs.dynamic_scans.outputs.zap_alerts == 'true')) }}
     runs-on: ubuntu-latest
     steps:
       - name: Download All Artifacts
@@ -269,19 +455,57 @@ jobs:
           path: raw-reports
 
       - name: Organize Clean Folder & Zip
+        env:
+          EXPECTED_REPOS: ${{ needs.discover_repos.outputs.repos }}
+          PUBLIC_REPOS: ${{ needs.discover_repos.outputs.public_repos }}
         run: |
-          mkdir -p reports/_dynamic_web_scans
-          cp -r raw-reports/dynamic-web-scans/. reports/_dynamic_web_scans/
-          for d in raw-reports/repo-report-*/; do
-            [ -s "${d}repo_name.txt" ] || continue
-            name=$(basename "$d" | sed 's/^repo-report-//')
-            mkdir -p "reports/$name"
-            cp -r "${d}." "reports/$name/"
-          done
-          if ! compgen -G 'reports/*/repo_name.txt' > /dev/null; then
-            echo "::error::No repository reports found. Email suppressed."
-            exit 1
-          fi
+          python3 - << 'EOF'
+          import json, os, re, shutil
+          from pathlib import Path
+
+          public = set(json.loads(os.environ['PUBLIC_REPOS']))
+          expected = json.loads(os.environ["EXPECTED_REPOS"])
+          root = Path("raw-reports")
+          def stop(reason):
+              raise SystemExit(f"::error::{reason}. Email suppressed.")
+
+          if not isinstance(expected, list) or not expected:
+              stop("Empty repository inventory")
+          names = {repo.replace("/", "_"): repo for repo in expected}
+          actual = {d.name[len("repo-report-"):]: d for d in root.glob("repo-report-*") if d.is_dir()}
+          if len(names) != len(expected) or set(names) != set(actual):
+              stop(f"Repository inventory mismatch, missing {sorted(names.keys()-actual.keys())}, unexpected {sorted(actual.keys()-names.keys())}")
+          for slug, repo in names.items():
+              d = actual[slug]
+              marker = d / "repo_name.txt"
+              if not marker.is_file() or marker.read_text(encoding="utf-8").strip() != repo:
+                  stop(f"Invalid repository identity for {slug}")
+              if not (d / "scan-meta.json").is_file():
+                  stop(f"Missing scan metadata for {repo}")
+              meta = json.loads((d / "scan-meta.json").read_text(encoding="utf-8"))
+              if meta["public"] != (repo in public) or not re.fullmatch(r"[0-9a-f]{40}", meta["commit"]):
+                  stop(f"Invalid scan metadata for {repo}")
+              if meta["public"] and meta["packages"] is not None:
+                  if not (d / "sbom.syft.json").is_file():
+                      stop(f"Missing Syft SBOM for {repo}")
+                  inventory = json.loads((d / "sbom.syft.json").read_text(encoding="utf-8"))
+                  if not isinstance(inventory["artifacts"], list) or len(inventory["artifacts"]) != meta["packages"]:
+                      stop(f"Invalid SBOM for {repo}")
+              for language, status in meta["codeql"].items():
+                  if not re.fullmatch("[a-z]+", language) or not meta["public"] or status not in ("Complete", "Scan Failed", "Build required"):
+                      stop(f"Invalid CodeQL metadata for {repo}")
+                  if status == "Complete" and not (d / f"codeql-{language}.sarif").is_file():
+                      stop(f"Missing CodeQL report for {repo} ({language})")
+              for tool in ("semgrep", "checkov", "grype", "trivy"):
+                  for fmt in ("txt", "json"):
+                      rc = d / f"{tool}.{fmt}.rc"
+                      if not rc.is_file() or not rc.read_text().strip().isdigit():
+                          stop(f"Missing scan status for {repo} {tool} {fmt}")
+                      if int(rc.read_text()) in ({0, 1} if tool == "checkov" else {0}) and not (d / f"{tool}-results.{fmt}").is_file():
+                          stop(f"Missing successful scan output for {repo} {tool} {fmt}")
+              shutil.copytree(d, Path("reports") / slug)
+          shutil.copytree(root / "dynamic-web-scans", "reports/_dynamic_web_scans")
+          EOF
           REPORT_DATE=$(date +%Y-%m-%d)
           ZIP_FILE="security-reports-${REPORT_DATE}.zip"
           zip -rq "$ZIP_FILE" reports/
@@ -333,127 +557,316 @@ jobs:
           def pill(text, fg, bg):
               return f'<span style="display:inline-block;background:{bg};color:{fg};font-size:11px;font-weight:600;padding:2px 8px;border-radius:12px;white-space:nowrap;">{html.escape(str(text))}</span>'
 
+          # 每个工具独立校验。先解析完整份 JSON，再将结果计入汇总。
+          FAILED, PARTIAL, NA, OK = "Scan Failed", "Partial", "Not Applicable", "Complete"
+
+          def require(condition):
+              if not condition:
+                  raise ValueError("Invalid report structure")
+
+          def report_rows(value):
+              require(isinstance(value, list) and all(isinstance(v, dict) for v in value))
+              return value
+
+          def parse_semgrep(raw):
+              items = []
+              for it in report_rows(raw["results"]):
+                  sev = it["extra"]["severity"].upper()
+                  require(it["path"] and it["check_id"] and sev)
+                  items.append({"rule": it["check_id"].split(".")[-1],
+                                "loc": f"{it['path']}:{it.get('start', {}).get('line', '?')}",
+                                "sev": sev, "msg": one_complete_sentence(it["extra"].get("message", ""))})
+              paths = raw["paths"]
+              scanned = paths["scanned"]
+              require(isinstance(scanned, list))
+              errors = report_rows(raw["errors"])
+              skipped = len(paths.get("skipped", []))
+              rules = len(raw.get("skipped_rules", []))
+              state = PARTIAL if errors or skipped or rules else OK if scanned or items else NA
+              if any(e.get("level") == "error" for e in errors) and not scanned:
+                  state = FAILED
+              detail = f"{len(scanned)} files scanned, {len(errors)} diagnostics"
+              if skipped:
+                  detail += f", {skipped} files skipped"
+              if rules:
+                  detail += f", {rules} rules skipped"
+              return items, state, detail
+
+          def parse_checkov(raw):
+              items, passed, skipped, errors = [], 0, 0, 0
+              for block in report_rows(raw if isinstance(raw, list) else [raw]):
+                  summary, results = block["summary"], block["results"]
+                  failed = report_rows(results["failed_checks"])
+                  require(len(failed) == summary["failed"] and len(report_rows(results["passed_checks"])) == summary["passed"])
+                  passed += summary["passed"]
+                  skipped += summary["skipped"]
+                  errors += max(summary["parsing_errors"], len(results.get("parsing_errors", [])))
+                  for fc in failed:
+                      lr = fc.get("file_line_range") or []
+                      suffix = f":{lr[0]}-{lr[1]}" if len(lr) == 2 else ""
+                      items.append({"id": fc["check_id"], "name": re.sub(r"\s+", " ", fc["check_name"]).strip(),
+                                    "loc": f"{fc['file_path']}{suffix}"})
+              state = PARTIAL if errors or skipped else OK if items or passed else NA
+              return (items, passed), state, f"{passed} passed, {len(items)} failed, {skipped} skipped, {errors} parse errors"
+
+          def dependency(pkg, ver, ecosystem, locs, advisory, aliases, sev, fixes, desc, title=False, ranges=()):
+              require(all(isinstance(s, str) and s.strip() for s in (pkg, ver, advisory, ecosystem)))
+              require(all(isinstance(s, str) for s in [*locs, *aliases, *fixes, *ranges]))
+              level = (sev or "Unknown").capitalize()
+              if level == "Moderate":
+                  level = "Medium"
+              return {"key": (pkg, ver, ecosystem), "id": advisory, "aliases": aliases,
+                      "locs": {s.lstrip("/") for s in locs if s}, "fixes": fixes, "ranges": ranges,
+                      "sev": level if level in SEV_ORDER else "Unknown",
+                      "desc": re.sub(r"\s+", " ", desc).strip() if title else one_complete_sentence(desc), "title": title}
+
+          def ecosystem(purl, fallback):
+              match = re.match(r"pkg:([^/]+)/", purl or "")
+              return (match.group(1) if match else fallback).lower()
+
+          def parse_grype(raw):
+              items = []
+              for m in report_rows(raw["matches"]):
+                  v, a = m["vulnerability"], m["artifact"]
+                  aliases = [x["id"] for x in report_rows(m.get("relatedVulnerabilities") or [])]
+                  fixes = (v.get("fix") or {}).get("versions") or []
+                  require(isinstance(fixes, list))
+                  ranges = [dt["found"]["versionConstraint"] for dt in report_rows(m.get("matchDetails") or [])
+                            if (dt.get("found") or {}).get("versionConstraint")]
+                  items.append(dependency(a["name"], a["version"], ecosystem(a.get("purl"), a["type"]),
+                                          [x["path"] for x in report_rows(a.get("locations") or [])], v["id"], aliases,
+                                          v.get("severity"), fixes, v.get("description"), ranges=ranges))
+              return items, OK, f"{len(items)} matches"
+
+          def parse_trivy(raw):
+              require(raw.get("SchemaVersion") and raw.get("ArtifactType"))
+              targets = report_rows(raw.get("Results", []))
+              items = []
+              for target in targets:
+                  loc = target["Target"]
+                  for v in report_rows(target.get("Vulnerabilities", [])):
+                      title = (v.get("Title") or "").strip()
+                      if title.endswith(("...", "…")):
+                          title = ""
+                      fixes = [s.strip() for s in (v.get("FixedVersion") or "").split(",") if s.strip()]
+                      kind = ecosystem((v.get("PkgIdentifier") or {}).get("PURL"), target.get("Type", "unknown"))
+                      items.append(dependency(v["PkgName"], v["InstalledVersion"], kind, [loc], v["VulnerabilityID"],
+                                              [], v.get("Severity"), fixes, title or v.get("Description"), bool(title)))
+              return items, OK if targets else NA, f"{len(targets)} targets, {len(items)} matches"
+
+          def load_scan(d, tool, parse, empty):
+              try:
+                  rc, txt_rc = [int((d / f"{tool}.{fmt}.rc").read_text()) for fmt in ("json", "txt")]
+                  raw = json.loads((d / f"{tool}-results.json").read_text(encoding="utf-8"))
+                  data, state, detail = parse(raw)
+                  counts = d / "semgrep-skips.txt"
+                  if tool == "semgrep" and counts.exists() and not raw["paths"].get("skipped"):
+                      excluded = sum(int(n) for n in counts.read_text().splitlines())
+                      if excluded:
+                          detail += f", {excluded} files excluded"
+                          if state != FAILED:
+                              state = PARTIAL
+                  # Checkov 发现策略违规时正常返回 1，必须同时有对应的失败记录。
+                  allowed = {0, 1} if tool == "checkov" and data[0] else {0}
+                  if rc not in allowed:
+                      state = FAILED
+                      detail += f", JSON exit {rc}"
+                  text_report = d / f"{tool}-results.txt"
+                  has_findings = bool(data[0]) if tool == "checkov" else bool(data)
+                  if txt_rc not in allowed or not text_report.is_file() or (has_findings and not text_report.stat().st_size):
+                      state = FAILED if state == FAILED else PARTIAL
+                      detail += ", text report unavailable"
+              except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError):
+                  data, state, detail = empty, FAILED, "Missing or invalid report"
+              if state in (FAILED, PARTIAL):
+                  print(f"::warning::{d.name} {tool} — {state} ({detail})")
+              return data, state, f"{tool.title()} — {state} ({detail})"
+
+          # 只接受可直接比较的稳定版本。多条修复分支按候选的主版本、次版本选择适用门槛。
+          def version(s):
+              if re.fullmatch(r"\d+\.\d+\.\d+", s):
+                  return tuple(map(int, s.split(".")))
+              return None
+
+          def fixed_candidate(installed, records):
+              current = version(installed)
+              if not current or not records:
+                  return ""
+              requirements, candidates, bounds = [], set(), []
+              for record in records:
+                  choices = {version(s.removeprefix(">=")) for s in record["fixes"]}
+                  if not choices or None in choices:
+                      return ""
+                  requirements.append(choices)
+                  candidates.update(choices)
+                  for constraint in record["ranges"]:
+                      # 只处理归档里可验证的、包含当前版本的单段受影响范围。
+                      match = re.fullmatch(r"(?:>=?(\d+\.\d+\.\d+),)?(<|<=)(\d+\.\d+\.\d+) \(semantic\)", constraint)
+                      if not match or (match[1] and current < version(match[1])):
+                          return ""
+                      bounds.append((match[2], version(match[3])))
+              for candidate in sorted(candidates):
+                  if candidate <= current or any(candidate < b or (op == "<=" and candidate == b) for op, b in bounds):
+                      continue
+                  for choices in requirements:
+                      if len(choices) == 1:
+                          minimum = next(iter(choices))
+                      else:
+                          branch = [v for v in choices if v[0] == candidate[0] and v[1] <= candidate[1]]
+                          if not branch:
+                              break
+                          minimum = max(branch)
+                      if candidate < minimum:
+                          break
+                  else:
+                      return ".".join(map(str, candidate))
+              return ""
+
+          def merge_dependencies(records):
+              # 只在同一生态、包名和安装版本内合并明确的一对一 GHSA/CVE 别名。
+              aliases = defaultdict(set)
+              for r in records:
+                  if r["id"].startswith("GHSA-"):
+                      aliases[r["key"], r["id"]].update(v for v in r["aliases"] if re.fullmatch(r"CVE-\d{4}-\d+", v))
+              grouped = defaultdict(list)
+              for r in records:
+                  linked = aliases[r["key"], r["id"]]
+                  cid = next(iter(linked)) if len(linked) == 1 else r["id"]
+                  grouped[r["key"], cid].append(r)
+              findings, meta = {}, {}
+              for (key, cid), group in grouped.items():
+                  item = max(group, key=lambda v: (v["title"], bool(v["desc"]), len(v["desc"])))
+                  level = max((v["sev"] for v in group), key=SEV_RANK.get)
+                  ids = sorted({v["id"] for v in group} - {cid})
+                  label = " / ".join([cid, *ids])
+                  findings[key, label] = {"sev": level, "desc": item["desc"]}
+                  pkg = meta.setdefault(key, {"locations": set(), "records": []})
+                  for v in group:
+                      pkg["locations"].update(v["locs"])
+                      pkg["records"].append(v)
+              for key, pkg in meta.items():
+                  pkg["loc"] = ", ".join(sorted(pkg.pop("locations"))) or "-"
+                  evidence = pkg.pop("records")
+                  # npm 可比较稳定版本分支；其他生态只展示所有公告一致的单一候选。
+                  unanimous = len({tuple(v["fixes"]) for v in evidence}) == 1 and len(evidence[0]["fixes"]) == 1
+                  pkg["fix"] = fixed_candidate(key[1], evidence) if key[2] == "npm" or unanimous else ""
+              return findings, meta
+
+          def load_codeql(d, meta):
+              if not meta["public"]:
+                  return [], "Skipped", "Private repository"
+              states = dict(meta["codeql"])
+              findings = []
+              for language, state in states.items():
+                  if state != OK:
+                      continue
+                  try:
+                      report = json.loads((d / f"codeql-{language}.sarif").read_text(encoding="utf-8"))
+                      runs = report_rows(report["runs"])
+                      require(report["version"] == "2.1.0" and runs)
+                      items = []
+                      for run in runs:
+                          require(run["tool"]["driver"]["name"] == "CodeQL")
+                          require(all(x.get("executionSuccessful") is not False for x in report_rows(run.get("invocations", []))))
+                          for item in report_rows(run["results"]):
+                              loc = (item.get("locations") or [{}])[0].get("physicalLocation", {})
+                              path = loc.get("artifactLocation", {}).get("uri", "-")
+                              line = loc.get("region", {}).get("startLine", "?")
+                              items.append({"rule": str(item["ruleId"]), "loc": f"{path}:{line}",
+                                            "msg": str(item["message"]["text"]), "language": language})
+                      findings.extend(items)
+                  except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError):
+                      states[language] = FAILED
+              done = sum(s == OK for s in states.values())
+              if not states:
+                  return [], NA, "No recognized CodeQL language"
+              state = OK if done == len(states) else PARTIAL if done else FAILED if FAILED in states.values() else "Not covered"
+              detail = ", ".join(f"{lang} ({state})" for lang, state in states.items())
+              return findings, state, detail
+
           repos_data = []
-          for d in sorted([p for p in Path("reports").iterdir() if p.is_dir() and p.name != "_dynamic_web_scans"]):
+          for d in sorted(p for p in Path("reports").iterdir() if p.is_dir() and p.name != "_dynamic_web_scans"):
               slug = d.name
-              repo_name = (d / "repo_name.txt").read_text(encoding="utf-8").strip() if (d / "repo_name.txt").exists() else slug.replace("__", "/")
-
+              repo_name = (d / "repo_name.txt").read_text(encoding="utf-8").strip()
+              meta = json.loads((d / "scan-meta.json").read_text(encoding="utf-8"))
+              ql_items, ql_state, ql_detail = load_codeql(d, meta)
+              packages = meta["packages"]
+              revision = meta["commit"][:12]
+              sg_all, code_state, sg_info = load_scan(d, "semgrep", parse_semgrep, [])
+              (ck_items, ck_passed), config_state, ck_info = load_scan(d, "checkov", parse_checkov, ([], 0))
+              grype, gr_state, gr_info = load_scan(d, "grype", parse_grype, [])
+              trivy, tr_state, tr_info = load_scan(d, "trivy", parse_trivy, [])
               sg_by_sev = defaultdict(list)
-              sg_all = []
-              if (d / "semgrep-results.json").exists():
-                  try:
-                      for it in (json.loads((d / "semgrep-results.json").read_text(encoding="utf-8") or "{}").get("results") or []):
-                          rule = (it.get("check_id") or "rule").split(".")[-1]
-                          loc = f"{it.get('path','-')}:{it.get('start',{}).get('line','?')}"
-                          sev = (it.get("extra") or {}).get("severity", "WARNING").upper()
-                          msg = one_complete_sentence((it.get("extra") or {}).get("message", ""))
-                          entry = {"rule": rule, "loc": loc, "sev": sev, "msg": msg}
-                          sg_by_sev[sev].append(entry)
-                          sg_all.append(entry)
-                  except Exception:
-                      pass
-
-              ck_items, ck_passed = [], 0
-              if (d / "checkov-results.json").exists():
-                  try:
-                      raw = json.loads((d / "checkov-results.json").read_text(encoding="utf-8") or "{}")
-                      for blk in (raw if isinstance(raw, list) else [raw]):
-                          ck_passed += int((blk.get("summary") or {}).get("passed", 0) or 0)
-                          for fc in (blk.get("results", {}).get("failed_checks") or []):
-                              lr = fc.get("file_line_range") or []
-                              ltxt = f":{lr[0]}-{lr[1]}" if len(lr) == 2 else ""
-                              ck_items.append({
-                                  "id": fc.get("check_id", ""),
-                                  "name": re.sub(r"\s+", " ", str(fc.get("check_name", ""))).strip(),
-                                  "loc": f"{fc.get('file_path','')}{ltxt}",
-                              })
-                  except Exception:
-                      pass
-
-              cve_map = {}
-              pkg_meta = {}
-              def add_cve(pkg, ver, fix, loc, cve, sev, summary="", is_title=False):
-                  if not pkg or not cve:
-                      return
-                  sev_norm = (sev or "Unknown").capitalize()
-                  if sev_norm == "Moderate":
-                      sev_norm = "Medium"
-                  ver_s = ver or "-"
-                  if (pkg, ver_s) not in pkg_meta:
-                      pkg_meta[(pkg, ver_s)] = {"fix": fix or "", "loc": loc or "-"}
-                  else:
-                      if fix and not pkg_meta[(pkg, ver_s)]["fix"]:
-                          pkg_meta[(pkg, ver_s)]["fix"] = fix
-                      if loc and loc != "-" and pkg_meta[(pkg, ver_s)]["loc"] == "-":
-                          pkg_meta[(pkg, ver_s)]["loc"] = loc
-                  key = (pkg, ver_s, cve)
-                  clean_s = re.sub(r"\s+", " ", str(summary)).strip() if is_title else one_complete_sentence(summary)
-                  prev = cve_map.get(key)
-                  if not prev:
-                      cve_map[key] = {"sev": sev_norm, "desc": clean_s, "is_title": is_title and bool(clean_s)}
-                  else:
-                      if SEV_RANK.get(sev_norm, 0) > SEV_RANK.get(prev["sev"], 0):
-                          prev["sev"] = sev_norm
-                      if is_title and clean_s:
-                          prev["desc"] = clean_s
-                          prev["is_title"] = True
-                      elif not prev["desc"] and clean_s:
-                          prev["desc"] = clean_s
-
-              if (d / "grype-results.json").exists():
-                  try:
-                      for m in (json.loads((d / "grype-results.json").read_text(encoding="utf-8") or "{}").get("matches") or []):
-                          v, a = m.get("vulnerability", {}), m.get("artifact", {})
-                          fixes = (v.get("fix") or {}).get("versions") or []
-                          locs = a.get("locations") or []
-                          add_cve(a.get("name"), a.get("version"), fixes[0] if fixes else "", locs[0].get("path", "-") if locs else "-", v.get("id"), v.get("severity"), v.get("description", ""), is_title=False)
-                  except Exception:
-                      pass
-
-              if (d / "trivy-results.json").exists():
-                  try:
-                      for r in (json.loads((d / "trivy-results.json").read_text(encoding="utf-8") or "{}").get("Results") or []):
-                          for v in (r.get("Vulnerabilities") or []):
-                              title = (v.get("Title") or "").strip()
-                              if title.endswith(("...", "…")):
-                                  title = ""
-                              add_cve(v.get("PkgName"), v.get("InstalledVersion"), v.get("FixedVersion", ""), r.get("Target", "-"), v.get("VulnerabilityID"), v.get("Severity"), title or v.get("Description", ""), is_title=bool(title))
-                  except Exception:
-                      pass
+              for entry in sg_all:
+                  sg_by_sev[entry["sev"]].append(entry)
+              cve_map, pkg_meta = merge_dependencies(grype + trivy)
+              dep_state = OK
+              if FAILED in (gr_state, tr_state):
+                  dep_state = PARTIAL if cve_map or (tr_state == OK and gr_state == FAILED) else FAILED
+              elif PARTIAL in (gr_state, tr_state):
+                  dep_state = PARTIAL
+              elif tr_state == NA and not grype and not packages:
+                  dep_state = NA
+              if packages is None:
+                  dep_state = PARTIAL if tr_state == OK else FAILED
+              if dep_state in (PARTIAL, FAILED):
+                  for meta in pkg_meta.values():
+                      meta["fix"] = ""
+              states = (dep_state, code_state, config_state)
+              inventory = f"Syft — {packages} packages" if packages is not None else "Syft — Scan Failed"
+              coverage = (gr_info + " · " + tr_info + " · " + inventory, sg_info, ck_info,
+                          f"CodeQL — {ql_state}, {len(ql_items)} results, {ql_detail}, commit {revision}")
 
               by_sev = defaultdict(lambda: defaultdict(list))
               by_pkg = defaultdict(lambda: {"counts": Counter(), "top_rank": -1, "top_desc": ""})
-              for (pkg, ver, cve), info in cve_map.items():
+              for (key, cve), info in cve_map.items():
                   sv, dsc = info["sev"], info["desc"]
-                  by_sev[sv][(pkg, ver)].append((cve, dsc))
-                  by_pkg[(pkg, ver)]["counts"][sv] += 1
+                  by_sev[sv][key].append((cve, dsc))
+                  by_pkg[key]["counts"][sv] += 1
                   rk = SEV_RANK.get(sv, 0)
-                  if dsc and (rk > by_pkg[(pkg, ver)]["top_rank"] or not by_pkg[(pkg, ver)]["top_desc"]):
-                      by_pkg[(pkg, ver)]["top_rank"] = rk
-                      by_pkg[(pkg, ver)]["top_desc"] = dsc
+                  if dsc and (rk > by_pkg[key]["top_rank"] or not by_pkg[key]["top_desc"]):
+                      by_pkg[key]["top_rank"] = rk
+                      by_pkg[key]["top_desc"] = dsc
 
               top_deps = []
-              for (pkg, ver), pinfo in by_pkg.items():
-                  meta = pkg_meta[(pkg, ver)]
+              for key, pinfo in by_pkg.items():
+                  pkg, ver, _ = key
+                  meta = pkg_meta[key]
                   top_sev = max(pinfo["counts"].keys(), key=lambda s: SEV_RANK.get(s, 0))
                   top_deps.append((SEV_RANK.get(top_sev, 0), sum(pinfo["counts"].values()), pkg, ver, meta["fix"], meta["loc"], pinfo["counts"], pinfo["top_desc"]))
               top_deps.sort(key=lambda x: (-x[0], -x[1], x[2]))
 
               crit_high = sum(len(v) for sv in ("Critical", "High") for v in by_sev[sv].values())
               total_cves = len(cve_map)
-              has_issue = (total_cves > 0) or (len(sg_all) > 0) or (len(ck_items) > 0)
+              has_issue = bool(total_cves or sg_all or ck_items or ql_items or ql_state in (FAILED, PARTIAL, "Not covered"))
               repos_data.append({
                   "slug": slug, "name": repo_name, "has_issue": has_issue,
+                  "states": states, "coverage": coverage,
+                  "ql_items": ql_items, "ql_state": ql_state, "ql_detail": ql_detail, "revision": revision,
+                  "inventory": inventory,
                   "crit_high": crit_high, "total_cves": total_cves, "total_pkgs": len(pkg_meta),
                   "by_sev": by_sev, "pkg_meta": pkg_meta, "top_deps": top_deps,
                   "sg_by_sev": sg_by_sev, "sg_all": sg_all,
                   "ck_items": ck_items, "ck_passed": ck_passed
               })
 
+          if not repos_data:
+              raise SystemExit("::error::No repository reports. Email suppressed.")
           repos_data.sort(key=lambda r: (-r["crit_high"], -r["total_cves"], -(len(r["sg_all"]) + len(r["ck_items"])), r["name"]))
 
           total_repos = len(repos_data)
-          affected_repos = sum(1 for r in repos_data if r["has_issue"])
+          affected_repos = sum(1 for r in repos_data if r["has_issue"] or any(st in (FAILED, PARTIAL) for st in r["states"]))
+          if os.environ.get("GITHUB_STEP_SUMMARY"):
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+                  for r in repos_data:
+                      print("###", r["name"], file=summary)
+                      for detail in r["coverage"]:
+                          print("-", detail, file=summary)
+          def kpi_count(count, indices):
+              if count:
+                  return count
+              statuses = {r["states"][i] for r in repos_data for i in indices}
+              return "—" if FAILED in statuses or PARTIAL in statuses or statuses == {NA} else 0
           total_crit_high = sum(r["crit_high"] for r in repos_data)
           total_code_cfg = sum(len(r["sg_all"]) + len(r["ck_items"]) for r in repos_data)
 
@@ -524,6 +937,9 @@ jobs:
           zap_low = len(zap_by_sev["Low"])
           dyn_note = "Skipped (TARGET_URL not configured)"
 
+          dep_kpi = kpi_count(total_crit_high, [0])
+          code_kpi = kpi_count(total_code_cfg, [1, 2])
+
           def summary_badges(r):
               clean = pill("Clean", "#116329", "#dafbe1")
               red = ("#cf222e", "#ffebe9")
@@ -531,14 +947,27 @@ jobs:
               high, total = r["crit_high"], r["total_cves"]
               errors = len(r["sg_by_sev"].get("ERROR", []))
               findings, failed = len(r["sg_all"]), len(r["ck_items"])
-              deps = pill(f"{total} CVEs", *yellow) if total else clean
+              deps = pill(f"{total} findings", *yellow) if total else clean
               if high:
                   deps = pill(f"{high} High/Crit / {total}", *red)
               code = pill(f"{findings} findings", *yellow) if findings else clean
               if errors:
                   code = pill(f"{errors} {'Error' if errors == 1 else 'Errors'} / {findings}", *red)
               config = pill(f"{failed} failed", *red) if failed else clean
-              return deps, code, config
+              badges = []
+              for state, count, badge in zip(r["states"], (total, findings, failed), (deps, code, config)):
+                  if state != OK:
+                      color = red if state == FAILED else yellow if state == PARTIAL else ("#57606a", "#eaeef2")
+                      badge = (badge + " " if count else "") + pill(state, *color)
+                  badges.append(badge)
+              return badges
+
+          def codeql_badge(r):
+              state, count = r["ql_state"], len(r["ql_items"])
+              if state == OK:
+                  return pill(f"CodeQL {count}", "#9a6700", "#fff8c5") if count else pill("CodeQL Clean", "#116329", "#dafbe1")
+              color = ("#cf222e", "#ffebe9") if state == FAILED else ("#9a6700", "#fff8c5") if state in (PARTIAL, "Not covered") else ("#57606a", "#eaeef2")
+              return pill(f"CodeQL {count} · {state}" if count else f"CodeQL {state}", *color)
 
           # 输出 1：精简版邮件正文 (email-report.html)
           summary_rows = ""
@@ -549,7 +978,7 @@ jobs:
               <tr>
                 <td style="padding:9px 10px;border-bottom:1px solid #eaeef2;font-weight:600;color:#24292f;">{html.escape(r['name'])}</td>
                 <td style="padding:9px 10px;border-bottom:1px solid #eaeef2;text-align:center;">{sca_cell}</td>
-                <td style="padding:9px 10px;border-bottom:1px solid #eaeef2;text-align:center;">{sg_cell}</td>
+                <td style="padding:9px 10px;border-bottom:1px solid #eaeef2;text-align:center;">{sg_cell}<br>{codeql_badge(r)}</td>
                 <td style="padding:9px 10px;border-bottom:1px solid #eaeef2;text-align:center;">{ck_cell}</td>
               </tr>"""
 
@@ -561,7 +990,7 @@ jobs:
                   sev_badges = " ".join(pill(f"{counts[s]} {s}", SEV_STYLE[s][0], SEV_STYLE[s][1]) for s in ["Critical", "High", "Medium", "Low"] if counts[s])
                   ver_html = f'<span style="background:#ffebe9;color:#cf222e;font-family:monospace;font-size:11px;padding:1px 5px;border-radius:3px;">{html.escape(ver)}</span>'
                   if fix:
-                      ver_html += f' &rarr; <span style="background:#dafbe1;color:#116329;font-family:monospace;font-size:11px;padding:1px 5px;border-radius:3px;">{html.escape(fix)}</span>'
+                      ver_html += f' &rarr; <span title="Candidate from reported fixes. Verify compatibility." style="background:#dafbe1;color:#116329;font-family:monospace;font-size:11px;padding:1px 5px;border-radius:3px;">{html.escape(fix)}</span>'
                   dep_rows += f"""
                   <tr>
                     <td style="padding:7px 6px;border-top:1px solid #eaeef2;vertical-align:middle;">
@@ -580,6 +1009,12 @@ jobs:
               )
               sg_block = f'<div style="margin-top:10px;padding-top:8px;border-top:1px solid #eaeef2;font-size:12px;"><strong>Code (Semgrep, {len(r["sg_all"])}):</strong><ul style="margin:4px 0 0 0;padding-left:18px;">{sg_items_html}</ul></div>' if r["sg_all"] else ""
 
+              ql_rows = "".join(f'<li><code>{html.escape(it["rule"])}</code> <span style="color:#57606a;">({html.escape(it["loc"])})</span></li>' for it in r["ql_items"][:2])
+              ql_block = ""
+              if ql_rows or r["ql_state"] in (PARTIAL, FAILED, "Not covered"):
+                  ql_list = f'<ul style="margin:4px 0 0 0;padding-left:18px;">{ql_rows}</ul>' if ql_rows else ""
+                  ql_block = f'<div style="margin-top:10px;padding-top:8px;border-top:1px solid #eaeef2;font-size:12px;">{codeql_badge(r)} {html.escape(r["ql_detail"])}{ql_list}</div>'
+
               ck_items_html = "".join(f'<li><code>{html.escape(it["id"])}</code> — {html.escape(it["name"])} (<code>{html.escape(it["loc"])}</code>)</li>' for it in r["ck_items"][:2])
               ck_block = f'<div style="margin-top:10px;padding-top:8px;border-top:1px solid #eaeef2;font-size:12px;"><strong>Config (Checkov, {len(r["ck_items"])} failed):</strong><ul style="margin:4px 0 0 0;padding-left:18px;color:#57606a;">{ck_items_html}</ul></div>' if r["ck_items"] else ""
 
@@ -589,7 +1024,7 @@ jobs:
                   <td style="font-size:15px;font-weight:700;color:#0969da;">&#9888;&#65039; {html.escape(r['name'])}</td>
                   <td style="text-align:right;font-size:11px;color:#57606a;">ZIP: <code>reports/{html.escape(r['slug'])}/</code></td>
                 </tr></table>
-                {dep_block}{sg_block}{ck_block}
+                {dep_block}{sg_block}{ql_block}{ck_block}
               </div>"""
 
           if dyn_ran:
@@ -616,7 +1051,7 @@ jobs:
                 {z_block}{f_block}
               </div>"""
 
-          if not action_cards:
+          if not action_cards and all(st == OK for r in repos_data for st in r["states"]):
               action_cards = '<div style="margin-top:16px;padding:14px;background:#dafbe1;color:#116329;border-radius:6px;font-size:13px;font-weight:600;">&#9989; All scanned repositories are clean. No action required.</div>'
 
           email_html = f"""<!DOCTYPE html>
@@ -629,11 +1064,11 @@ jobs:
                 <td style="width:33%;padding:10px;background:#f6f8fa;border:1px solid #d0d7de;border-radius:6px;text-align:center;">
                   <div style="font-size:20px;font-weight:700;">{affected_repos}/{total_repos}</div><div style="font-size:11px;color:#57606a;">Repos Need Review</div>
                 </td><td style="width:8px;"></td>
-                <td style="width:33%;padding:10px;background:{'#ffebe9' if total_crit_high else '#dafbe1'};border:1px solid {'#ff8182' if total_crit_high else '#4ac26b'};border-radius:6px;text-align:center;">
-                  <div style="font-size:20px;font-weight:700;color:{'#cf222e' if total_crit_high else '#116329'};">{total_crit_high}</div><div style="font-size:11px;color:{'#cf222e' if total_crit_high else '#116329'};">Critical / High CVEs</div>
+                <td style="width:33%;padding:10px;background:{'#ffebe9' if total_crit_high else '#dafbe1' if dep_kpi == 0 else '#f6f8fa'};border:1px solid {'#ff8182' if total_crit_high else '#4ac26b' if dep_kpi == 0 else '#d0d7de'};border-radius:6px;text-align:center;">
+                  <div style="font-size:20px;font-weight:700;color:{'#cf222e' if total_crit_high else '#116329' if dep_kpi == 0 else '#57606a'};">{dep_kpi}</div><div style="font-size:11px;color:{'#cf222e' if total_crit_high else '#116329' if dep_kpi == 0 else '#57606a'};">Critical / High SCA Findings</div>
                 </td><td style="width:8px;"></td>
-                <td style="width:33%;padding:10px;background:{'#fff8c5' if total_code_cfg else '#dafbe1'};border:1px solid {'#d4a72c' if total_code_cfg else '#4ac26b'};border-radius:6px;text-align:center;">
-                  <div style="font-size:20px;font-weight:700;color:{'#9a6700' if total_code_cfg else '#116329'};">{total_code_cfg}</div><div style="font-size:11px;color:{'#9a6700' if total_code_cfg else '#116329'};">Code &amp; Config Issues</div>
+                <td style="width:33%;padding:10px;background:{'#fff8c5' if total_code_cfg else '#dafbe1' if code_kpi == 0 else '#f6f8fa'};border:1px solid {'#d4a72c' if total_code_cfg else '#4ac26b' if code_kpi == 0 else '#d0d7de'};border-radius:6px;text-align:center;">
+                  <div style="font-size:20px;font-weight:700;color:{'#9a6700' if total_code_cfg else '#116329' if code_kpi == 0 else '#57606a'};">{code_kpi}</div><div style="font-size:11px;color:{'#9a6700' if total_code_cfg else '#116329' if code_kpi == 0 else '#57606a'};">Semgrep &amp; Checkov Issues</div>
                 </td>
               </tr></table>
 
@@ -671,40 +1106,47 @@ jobs:
                       cve_cnt = sum(len(v) for v in pkgs_dict.values())
                       pkg_cnt = len(pkgs_dict)
                       pkg_blocks = ""
-                      for (pkg, ver), cves in sorted(pkgs_dict.items(), key=lambda x: (-len(x[1]), x[0][0])):
-                          meta = r["pkg_meta"][(pkg, ver)]
-                          ver_html = f'<span class="ver-old">{html.escape(ver)}</span>' + (f' &rarr; <span class="ver-new">{html.escape(meta["fix"])}</span>' if meta["fix"] else '')
+                      for key, cves in sorted(pkgs_dict.items(), key=lambda x: (-len(x[1]), x[0][0])):
+                          pkg, ver, _ = key
+                          meta = r["pkg_meta"][key]
+                          ver_html = f'<span class="ver-old">{html.escape(ver)}</span>' + (f' &rarr; <span class="ver-new" title="Candidate from reported fixes. Verify compatibility.">{html.escape(meta["fix"])}</span>' if meta["fix"] else '')
                           cve_rows = "".join(f'<div class="cve-row"><code class="cve-id">{html.escape(cid)}</code> <span class="desc">{html.escape(dsc or "See raw report in ZIP for details.")}</span></div>' for cid, dsc in sorted(cves))
-                          pkg_blocks += f'<details class="pkg-item"><summary><code class="pkg-name">{html.escape(pkg)}</code> <span class="pkg-loc">{html.escape(meta["loc"])}</span><span class="right-group">{ver_html} {pill(f"{len(cves)} CVE", fg, bg)}</span></summary><div class="pkg-body">{cve_rows}</div></details>'
-                      sev_layers += f'<details class="sev-layer" style="border-left:4px solid {bdr};"><summary class="sev-summary" style="background:{bg}55;">{pill(sev, fg, bg)} <span class="sev-meta">{cve_cnt} CVE(s) across {pkg_cnt} package(s)</span><span class="right-group hint">Click &#9656; to expand</span></summary><div class="sev-body">{pkg_blocks}</div></details>'
-                  dep_section = f'<details class="section"><summary class="section-header"><span>1. Dependencies (SCA — Grype / Trivy)</span><span class="muted">{r["total_pkgs"]} packages, {r["total_cves"]} CVEs</span><span class="right-group">{sca_badge}</span></summary><div class="section-body">{sev_layers}</div></details>'
+                          pkg_blocks += f'<details class="pkg-item"><summary><code class="pkg-name">{html.escape(pkg)}</code> <span class="pkg-loc">{html.escape(meta["loc"])}</span><span class="right-group">{ver_html} {pill(f"{len(cves)} finding(s)", fg, bg)}</span></summary><div class="pkg-body">{cve_rows}</div></details>'
+                      sev_layers += f'<details class="sev-layer" style="border-left:4px solid {bdr};"><summary class="sev-summary" style="background:{bg}55;">{pill(sev, fg, bg)} <span class="sev-meta">{cve_cnt} finding(s) across {pkg_cnt} package(s)</span><span class="right-group hint">Click &#9656; to expand</span></summary><div class="sev-body">{pkg_blocks}</div></details>'
+                  dep_section = f'<details class="section"><summary class="section-header"><span>1. Dependencies (SCA — Grype / Trivy)</span><span class="muted" title="{html.escape(r["coverage"][0])}">{r["total_pkgs"]} affected package versions, {r["total_cves"]} findings · {r["inventory"]}</span><span class="right-group">{sca_badge}</span></summary><div class="section-body">{sev_layers}</div></details>'
               else:
-                  clean_dep = pill("Clean — 0 vulnerable packages", "#116329", "#dafbe1")
-                  dep_section = f'<div class="section clean-section"><div class="section-header"><span>1. Dependencies (SCA — Grype / Trivy)</span><span class="right-group">{clean_dep}</span></div></div>'
+                  clean_dep = sca_badge
+                  dep_section = f'<div class="section clean-section"><div class="section-header"><span>1. Dependencies (SCA — Grype / Trivy)</span><span class="muted">{r["inventory"]}</span><span class="right-group">{clean_dep}</span></div></div>'
 
               if r["sg_all"]:
                   sg_layers = ""
-                  for sev in ["ERROR", "WARNING", "INFO"]:
+                  for sev in ["ERROR", "WARNING", "INFO", *sorted(set(r["sg_by_sev"]) - {"ERROR", "WARNING", "INFO"})]:
                       items = r["sg_by_sev"].get(sev)
                       if not items:
                           continue
                       fg, bg, bdr = ("#cf222e", "#ffebe9", "#ff8182") if sev == "ERROR" else ("#9a6700", "#fff8c5", "#d4a72c") if sev == "WARNING" else ("#57606a", "#eaeef2", "#d0d7de")
                       rows = "".join(f'<div class="item-row"><code>{html.escape(it["rule"])}</code> <span class="pkg-loc">{html.escape(it["loc"])}</span><div class="desc">{html.escape(it["msg"] or "See raw Semgrep report.")}</div></div>' for it in items)
                       sg_layers += f'<details class="sev-layer" style="border-left:4px solid {bdr};"><summary class="sev-summary" style="background:{bg}55;">{pill(sev, fg, bg)} <span class="sev-meta">{len(items)} finding(s)</span><span class="right-group hint">Click &#9656; to expand</span></summary><div class="sev-body">{rows}</div></details>'
-                  sg_section = f'<details class="section"><summary class="section-header"><span>2. Code Analysis (SAST — Semgrep)</span><span class="muted">{len(r["sg_all"])} findings</span><span class="right-group">{sg_badge}</span></summary><div class="section-body">{sg_layers}</div></details>'
+                  sg_section = f'<details class="section"><summary class="section-header"><span>2a. Code Analysis (SAST — Semgrep)</span><span class="muted">{html.escape(r["coverage"][1])}</span><span class="right-group">{sg_badge}</span></summary><div class="section-body">{sg_layers}</div></details>'
               else:
-                  clean_sg = pill("Clean", "#116329", "#dafbe1")
-                  sg_section = f'<div class="section clean-section"><div class="section-header"><span>2. Code Analysis (SAST — Semgrep)</span><span class="right-group">{clean_sg}</span></div></div>'
+                  clean_sg = sg_badge
+                  sg_section = f'<div class="section clean-section"><div class="section-header"><span>2a. Code Analysis (SAST — Semgrep)</span><span class="right-group">{clean_sg}</span></div></div>'
 
               if r["ck_items"]:
                   ck_rows = "".join(f'<div class="item-row"><code>{html.escape(it["id"])}</code> <span class="pkg-loc">{html.escape(it["loc"])}</span><div class="desc">{html.escape(it["name"])}</div></div>' for it in r["ck_items"])
-                  ck_section = f'<details class="section"><summary class="section-header"><span>3. Configuration Audit (IaC — Checkov)</span><span class="muted">{len(r["ck_items"])} failed, {r["ck_passed"]} passed</span><span class="right-group">{ck_badge}</span></summary><div class="section-body"><details class="sev-layer" style="border-left:4px solid #ff8182;"><summary class="sev-summary" style="background:#ffebe955;">{pill("FAILED", "#cf222e", "#ffebe9")} <span class="sev-meta">{len(r["ck_items"])} failed check(s)</span><span class="right-group hint">Click &#9656; to expand</span></summary><div class="sev-body">{ck_rows}</div></details></div></details>'
+                  ck_section = f'<details class="section"><summary class="section-header"><span>3. Configuration Audit (IaC — Checkov)</span><span class="muted">{html.escape(r["coverage"][2])}</span><span class="right-group">{ck_badge}</span></summary><div class="section-body"><details class="sev-layer" style="border-left:4px solid #ff8182;"><summary class="sev-summary" style="background:#ffebe955;">{pill("FAILED", "#cf222e", "#ffebe9")} <span class="sev-meta">{len(r["ck_items"])} failed check(s)</span><span class="right-group hint">Click &#9656; to expand</span></summary><div class="sev-body">{ck_rows}</div></details></div></details>'
               else:
-                  clean_ck = pill(f"Clean ({r['ck_passed']} passed)", "#116329", "#dafbe1")
+                  clean_ck = ck_badge
                   ck_section = f'<div class="section clean-section"><div class="section-header"><span>3. Configuration Audit (IaC — Checkov)</span><span class="right-group">{clean_ck}</span></div></div>'
 
+              ql_head = f'<span>2b. CodeQL</span><span class="muted">{html.escape(r["ql_detail"])} · {r["revision"]}</span><span class="right-group">{codeql_badge(r)}</span>'
+              if r["ql_items"]:
+                  ql_rows = "".join(f'<div class="item-row"><code>{html.escape(it["rule"])}</code> <span class="pkg-loc">{html.escape(it["loc"])}</span><div class="desc">{html.escape(it["msg"])}</div></div>' for it in r["ql_items"])
+                  ql_section = f'<details class="section"><summary class="section-header">{ql_head}</summary><div class="section-body">{ql_rows}</div></details>'
+              else:
+                  ql_section = f'<div class="section clean-section"><div class="section-header">{ql_head}</div></div>'
               labels = "".join(f'<span class="category"><span class="muted">{label}</span>{badge}</span>' for label, badge in [("Dependencies", sca_badge), ("Code", sg_badge), ("Config", ck_badge)])
-              repo_blocks += f'<details class="repo-card"><summary class="repo-header"><span class="repo-title">{html.escape(r["name"])}</span><span class="right-group">{labels}</span></summary><div class="repo-body">{dep_section}{sg_section}{ck_section}</div></details>'
+              repo_blocks += f'<details class="repo-card"><summary class="repo-header"><span class="repo-title">{html.escape(r["name"])}</span><span class="right-group">{labels} {codeql_badge(r)}</span></summary><div class="repo-body">{dep_section}{sg_section}{ql_section}{ck_section}</div></details>'
 
           dynamic_card = ""
           if dyn_ran:
@@ -768,12 +1210,12 @@ jobs:
             .cve-id{{font-weight:700;margin-right:6px;white-space:nowrap}} .desc{{color:#4b5563;font-size:12px;line-height:1.5;margin-top:2px}}
             .footer{{font-size:12px;color:#57606a;margin-top:18px;padding-top:12px;border-top:1px solid #d0d7de}}
           </style></head><body><div class="container">
-            <div class="header"><div><h1>Cybersecurity Alert Digest</h1><p class="subtitle">Click any &#9656; to expand step by step: Repository &rarr; Category &rarr; Severity &rarr; Package &rarr; CVE details.</p></div>
+            <div class="header"><div><h1>Cybersecurity Alert Digest</h1><p class="subtitle">Click any &#9656; to expand step by step: Repository &rarr; Category &rarr; Severity &rarr; Package &rarr; Advisory details.</p></div>
             <div class="controls"><button onclick="document.querySelectorAll('details').forEach(d=>d.open=true)">Expand all</button><button onclick="document.querySelectorAll('details').forEach(d=>d.open=false)">Collapse all</button></div></div>
             <div class="kpi-grid">
               <div class="kpi"><div class="kpi-num">{affected_repos}/{total_repos}</div><div class="kpi-label">Repos Need Review</div></div>
-              <div class="kpi {'danger' if total_crit_high else ''}"><div class="kpi-num">{total_crit_high}</div><div class="kpi-label">Critical / High CVEs</div></div>
-              <div class="kpi {'warn' if total_code_cfg else ''}"><div class="kpi-num">{total_code_cfg}</div><div class="kpi-label">Code &amp; Config Issues</div></div>
+              <div class="kpi {'danger' if total_crit_high else ''}"><div class="kpi-num">{dep_kpi}</div><div class="kpi-label">Critical / High SCA Findings</div></div>
+              <div class="kpi {'warn' if total_code_cfg else ''}"><div class="kpi-num">{code_kpi}</div><div class="kpi-label">Semgrep &amp; Checkov Issues</div></div>
             </div>
             {repo_blocks}
             {dynamic_card}
