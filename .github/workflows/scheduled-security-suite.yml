@@ -217,36 +217,50 @@ jobs:
           cp report_html.html report_md.md report_json.json out/_dynamic_web_scans/ 2>/dev/null || true
 
       # 工具 6：Ffuf (Fuzzing)
-      # 工具 6：Ffuf (Fuzzing)
-      # 工具 6：Ffuf (Fuzzing)
       - name: Ffuf Fuzzing Scan
         if: steps.check_target.outputs.enabled == 'true'
+        continue-on-error: true
+        shell: bash
         env:
           TARGET_URL: ${{ secrets.TARGET_URL }}
         run: |
+          dest=out/_dynamic_web_scans
+          echo "FAILED" > "$dest/ffuf_status.txt"
           CLEAN_URL="${TARGET_URL%/}"
-          HTTP_CODE=$(curl -sS -k --max-time 10 -o /dev/null -w "%{http_code}" "${CLEAN_URL}" 2>/dev/null || true)
-          HTTP_CODE="${HTTP_CODE:-000}"
-          if [ "$HTTP_CODE" = "000" ] || [ "$HTTP_CODE" -ge 502 ] 2>/dev/null; then
-            echo "UNREACHABLE (HTTP ${HTTP_CODE})" > out/_dynamic_web_scans/ffuf_status.txt
-          else
-            echo "OK (HTTP ${HTTP_CODE})" > out/_dynamic_web_scans/ffuf_status.txt
+          HTTP_CODE=$(curl -sS -k --max-time 10 -o /dev/null -w "%{http_code}" "${CLEAN_URL}" 2>/dev/null) || HTTP_CODE=000
+          if [[ ! "$HTTP_CODE" =~ ^[1-5][0-9]{2}$ || "$HTTP_CODE" -ge 502 ]]; then
+            echo "UNREACHABLE" > "$dest/ffuf_status.txt"
+            exit 0
           fi
           curl -sSL https://github.com/ffuf/ffuf/releases/download/v2.1.0/ffuf_2.1.0_linux_amd64.tar.gz -o ffuf.tar.gz
           tar -xzf ffuf.tar.gz ffuf
           chmod +x ffuf
           curl -sSL https://raw.githubusercontent.com/danielmiessler/SecLists/master/Discovery/Web-Content/api/api-endpoints.txt -o wordlist.txt
           ./ffuf -w wordlist.txt -u "${CLEAN_URL}/FUZZ" -o fuzz-results.txt -of md || true
-          ./ffuf -w wordlist.txt -u "${CLEAN_URL}/FUZZ" -o fuzz-results.json -of json || true
-          [ -f fuzz-results.txt ] && mv fuzz-results.txt out/_dynamic_web_scans/ || touch out/_dynamic_web_scans/fuzz-results.txt
-          [ -f fuzz-results.json ] && mv fuzz-results.json out/_dynamic_web_scans/ || echo '{}' > out/_dynamic_web_scans/fuzz-results.json
+          if [ -f fuzz-results.txt ]; then mv fuzz-results.txt "$dest/"; fi
+          ./ffuf -w wordlist.txt -u "${CLEAN_URL}/FUZZ" -o fuzz-results.json -of json 2>&1 | tee ffuf-progress.log
+          mv fuzz-results.json "$dest/"
+          # 仅在 JSON 任务完整结束且没有请求错误时确认成功。
+          last=$(tr '\r' '\n' < ffuf-progress.log | grep -F ':: Progress:' | tail -1)
+          if [[ "$last" =~ Progress:[[:space:]]*\[([1-9][0-9]*)/([0-9]+)\] ]] &&
+             [[ "${BASH_REMATCH[1]}" == "${BASH_REMATCH[2]}" && "$last" =~ Errors:[[:space:]]+0[[:space:]]+:: ]]; then
+            echo "OK (HTTP ${HTTP_CODE})" > "$dest/ffuf_status.txt"
+          fi
+
+      - name: Upload Dynamic Web Scan Reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: dynamic-web-scans
+          path: out/_dynamic_web_scans/
+          if-no-files-found: error
+
   # ============================================================
   # 阶段 3：跨仓库汇总打包 + 生成邮件正文与可折叠交互网页 + 自动发送
   # ============================================================
   send_consolidated_report:
     name: "3. Bundle Reports & Send Digest Email"
     needs: [discover_repos, scan_repos, dynamic_scans]
-    if: always()
+    if: ${{ !cancelled() && needs.discover_repos.result == 'success' && needs.scan_repos.result == 'success' && needs.dynamic_scans.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - name: Download All Artifacts
@@ -256,18 +270,18 @@ jobs:
 
       - name: Organize Clean Folder & Zip
         run: |
-          mkdir -p reports
-          for d in raw-reports/*/; do
-            [ -d "$d" ] || continue
+          mkdir -p reports/_dynamic_web_scans
+          cp -r raw-reports/dynamic-web-scans/. reports/_dynamic_web_scans/
+          for d in raw-reports/repo-report-*/; do
+            [ -s "${d}repo_name.txt" ] || continue
             name=$(basename "$d" | sed 's/^repo-report-//')
-            if [ -f "${d}repo_name.txt" ]; then
-              mkdir -p "reports/$name"
-              cp -r "${d}." "reports/$name/"
-            else
-              mkdir -p "reports/_dynamic_web_scans"
-              cp -r "${d}." "reports/_dynamic_web_scans/"
-            fi
+            mkdir -p "reports/$name"
+            cp -r "${d}." "reports/$name/"
           done
+          if ! compgen -G 'reports/*/repo_name.txt' > /dev/null; then
+            echo "::error::No repository reports found. Email suppressed."
+            exit 1
+          fi
           REPORT_DATE=$(date +%Y-%m-%d)
           ZIP_FILE="security-reports-${REPORT_DATE}.zip"
           zip -rq "$ZIP_FILE" reports/
@@ -473,46 +487,64 @@ jobs:
               except Exception:
                   pass
 
-          ffuf_items = []
-          if (dyn_dir / "fuzz-results.json").exists():
+          dyn_enabled = (dyn_dir / "dyn_enabled.txt").exists()
+          zap_ok = (dyn_dir / "report_json.json").exists()
+          ffuf_items, ffuf_ok = [], False
+          if dyn_enabled:
               try:
-                  fraw = json.loads((dyn_dir / "fuzz-results.json").read_text(encoding="utf-8", errors="ignore") or "{}")
-                  for item in (fraw.get("results") or []):
-                      furl = str(item.get("url", ""))
+                  status = (dyn_dir / "ffuf_status.txt").read_text(encoding="utf-8").strip()
+                  if not re.fullmatch(r"OK \(HTTP [1-5]\d{2}\)", status):
+                      raise ValueError("Scan did not complete successfully")
+                  results = json.loads((dyn_dir / "fuzz-results.json").read_text(encoding="utf-8"))["results"]
+                  if not isinstance(results, list):
+                      raise ValueError("Invalid results array")
+                  for item in results:
+                      furl, code = item["url"], str(item["status"])
+                      if not re.match(r"^https?://[^/]+", furl) or not re.fullmatch(r"[1-5]\d{2}", code):
+                          raise ValueError("Invalid endpoint URL or HTTP status")
                       fpath = re.sub(r"^https?://[^/]+", "", furl) or "/"
                       ffuf_items.append({
                           "path": fpath,
                           "url": furl,
-                          "status": str(item.get("status", "")),
+                          "status": code,
                           "size": str(item.get("length", "")),
                       })
-              except Exception as e:
-                  print("FFUF JSON parse error:", e)
+                  ffuf_ok = True
+              except (OSError, ValueError, KeyError, TypeError) as e:
+                  ffuf_items.clear()
+                  print("::warning::Ffuf report unavailable:", e)
 
-          dyn_enabled = (dyn_dir / "dyn_enabled.txt").exists()
-          zap_ok = (dyn_dir / "report_json.json").exists()
-          ffuf_status_txt = (dyn_dir / "ffuf_status.txt").read_text(encoding="utf-8", errors="ignore").strip() if (dyn_dir / "ffuf_status.txt").exists() else ""
-          ffuf_ok = (dyn_dir / "fuzz-results.json").exists() and ffuf_status_txt.startswith("OK")
-          dyn_ran = zap_ok or ffuf_ok
+          ffuf_badge = pill("Failed / Unreachable", "#cf222e", "#ffebe9")
+          if ffuf_ok:
+              ffuf_badge = pill(f"{len(ffuf_items)} endpoints", "#0969da", "#ddf4ff") if ffuf_items else pill("0 matching paths", "#116329", "#dafbe1")
+          dyn_ran = dyn_enabled or zap_ok
           zap_total = sum(len(v) for v in zap_by_sev.values())
           zap_hi = len(zap_by_sev["High"])
           zap_med = len(zap_by_sev["Medium"])
           zap_low = len(zap_by_sev["Low"])
-          if dyn_ran:
-              tgt_txt = f" ({html.escape(zap_target)})" if zap_target else ""
-              dyn_note = f"Completed{tgt_txt} — {zap_total} ZAP alert(s) ({zap_hi} High, {zap_med} Medium), {len(ffuf_items)} Ffuf endpoint(s). Expand in attached <code>security-digest.html</code>."
-          elif dyn_enabled:
-              dyn_note = "Attempted — target unreachable or no report generated (check Dynamic Scans logs in Actions)"
-          else:
-              dyn_note = "Skipped (TARGET_URL not configured)"
+          dyn_note = "Skipped (TARGET_URL not configured)"
+
+          def summary_badges(r):
+              clean = pill("Clean", "#116329", "#dafbe1")
+              red = ("#cf222e", "#ffebe9")
+              yellow = ("#9a6700", "#fff8c5")
+              high, total = r["crit_high"], r["total_cves"]
+              errors = len(r["sg_by_sev"].get("ERROR", []))
+              findings, failed = len(r["sg_all"]), len(r["ck_items"])
+              deps = pill(f"{total} CVEs", *yellow) if total else clean
+              if high:
+                  deps = pill(f"{high} High/Crit / {total}", *red)
+              code = pill(f"{findings} findings", *yellow) if findings else clean
+              if errors:
+                  code = pill(f"{errors} {'Error' if errors == 1 else 'Errors'} / {findings}", *red)
+              config = pill(f"{failed} failed", *red) if failed else clean
+              return deps, code, config
 
           # 输出 1：精简版邮件正文 (email-report.html)
           summary_rows = ""
           action_cards = ""
           for r in repos_data:
-              sca_cell = pill(f"{r['crit_high']} High/Crit" if r["crit_high"] else f"{r['total_cves']} Med/Low", "#cf222e" if r["crit_high"] else "#9a6700", "#ffebe9" if r["crit_high"] else "#fff8c5") if r["total_cves"] else pill("Clean", "#116329", "#dafbe1")
-              sg_cell = pill(f"{len(r['sg_all'])} issues", "#9a6700", "#fff8c5") if r["sg_all"] else pill("Clean", "#116329", "#dafbe1")
-              ck_cell = pill(f"{len(r['ck_items'])} failed", "#cf222e", "#ffebe9") if r["ck_items"] else pill("Clean", "#116329", "#dafbe1")
+              sca_cell, sg_cell, ck_cell = summary_badges(r)
               summary_rows += f"""
               <tr>
                 <td style="padding:9px 10px;border-bottom:1px solid #eaeef2;font-weight:600;color:#24292f;">{html.escape(r['name'])}</td>
@@ -572,9 +604,8 @@ jobs:
                       top_zap.append((zsev, it))
               z_list = "".join(f'<li style="margin-bottom:3px;"><code>{html.escape(it["name"])}</code> <span style="color:#57606a;">({html.escape(zsev)} &middot; {html.escape(it["loc"])})</span></li>' for zsev, it in top_zap[:3])
               z_block = f'<div style="margin-top:8px;font-size:12px;"><strong>OWASP ZAP ({zap_total}):</strong> {z_badges}' + (f'<ul style="margin:4px 0 0 0;padding-left:18px;">{z_list}</ul>' if z_list else '') + '</div>'
-              f_list = "".join(f'<li style="margin-bottom:2px;"><code>{html.escape(it["path"])}</code> <span style="color:#57606a;">(HTTP {html.escape(it["status"])})</span></li>' for it in ffuf_items[:3])
-              f_empty = ' <span style="color:#57606a;">0 matching paths</span>' if ffuf_ok else (' ' + pill("Failed / " + (ffuf_status_txt or "Unreachable"), "#cf222e", "#ffebe9"))
-              f_block = f'<div style="margin-top:8px;padding-top:8px;border-top:1px solid #eaeef2;font-size:12px;"><strong>Ffuf API Discovery ({len(ffuf_items)} endpoints):</strong>' + (f'<ul style="margin:4px 0 0 0;padding-left:18px;">{f_list}</ul>' if f_list else f_empty) + '</div>'
+              f_list = "".join(f'<li style="margin-bottom:2px;"><code>{html.escape(it["path"])}</code> <span style="color:#57606a;">(HTTP {it["status"]})</span></li>' for it in ffuf_items)
+              f_block = f'<div style="margin-top:8px;padding-top:8px;border-top:1px solid #eaeef2;font-size:12px;"><strong>Ffuf API Discovery:</strong> {ffuf_badge}' + (f'<ul style="margin:4px 0 0 0;padding-left:18px;">{f_list}</ul>' if f_list else '') + '</div>'
               tgt_right = f'<code>{html.escape(zap_target)}</code>' if zap_target else 'Dynamic Target'
               action_cards += f"""
               <div style="border:1px solid #d0d7de;border-radius:8px;padding:14px 16px;margin-top:14px;">
@@ -628,9 +659,7 @@ jobs:
           # 输出 2：可折叠交互式网页附件 (security-digest.html)
           repo_blocks = ""
           for r in repos_data:
-              sca_badge = pill(f"{r['crit_high']} High/Crit" if r["crit_high"] else f"{r['total_cves']} Med/Low", "#cf222e" if r["crit_high"] else "#9a6700", "#ffebe9" if r["crit_high"] else "#fff8c5") if r["total_cves"] else pill("Clean", "#116329", "#dafbe1")
-              sg_badge = pill(f"{len(r['sg_all'])} findings", "#9a6700", "#fff8c5") if r["sg_all"] else pill("Clean", "#116329", "#dafbe1")
-              ck_badge = pill(f"{len(r['ck_items'])} failed", "#cf222e", "#ffebe9") if r["ck_items"] else pill("Clean", "#116329", "#dafbe1")
+              sca_badge, sg_badge, ck_badge = summary_badges(r)
 
               if r["total_cves"]:
                   sev_layers = ""
@@ -674,12 +703,12 @@ jobs:
                   clean_ck = pill(f"Clean ({r['ck_passed']} passed)", "#116329", "#dafbe1")
                   ck_section = f'<div class="section clean-section"><div class="section-header"><span>3. Configuration Audit (IaC — Checkov)</span><span class="right-group">{clean_ck}</span></div></div>'
 
-              repo_blocks += f'<details class="repo-card"><summary class="repo-header"><span class="repo-title">{html.escape(r["name"])}</span><span class="right-group">{sca_badge} {sg_badge} {ck_badge}</span></summary><div class="repo-body">{dep_section}{sg_section}{ck_section}</div></details>'
+              labels = "".join(f'<span class="category"><span class="muted">{label}</span>{badge}</span>' for label, badge in [("Dependencies", sca_badge), ("Code", sg_badge), ("Config", ck_badge)])
+              repo_blocks += f'<details class="repo-card"><summary class="repo-header"><span class="repo-title">{html.escape(r["name"])}</span><span class="right-group">{labels}</span></summary><div class="repo-body">{dep_section}{sg_section}{ck_section}</div></details>'
 
           dynamic_card = ""
           if dyn_ran:
               zap_badge = pill("Scan Failed / Unreachable", "#cf222e", "#ffebe9") if not zap_ok else (pill(f"{zap_hi} High / {zap_med} Med", "#cf222e" if zap_hi else "#9a6700", "#ffebe9" if zap_hi else "#fff8c5") if (zap_hi or zap_med) else (pill(f"{zap_total} Low/Info", "#57606a", "#eaeef2") if zap_total else pill("Clean", "#116329", "#dafbe1")))
-              ffuf_badge = pill("Failed / Unreachable", "#cf222e", "#ffebe9") if not ffuf_ok else (pill(f"{len(ffuf_items)} endpoints", "#0969da", "#ddf4ff") if ffuf_items else pill("0 found", "#116329", "#dafbe1"))
               if zap_total:
                   z_layers = ""
                   for zsev, zsty in [("High", ("#cf222e", "#ffebe9", "#ff8182")), ("Medium", ("#9a6700", "#fff8c5", "#d4a72c")), ("Low", ("#57606a", "#eaeef2", "#d0d7de")), ("Informational", ("#0969da", "#ddf4ff", "#54aeff"))]:
@@ -714,6 +743,7 @@ jobs:
             .kpi-num{{font-size:26px;font-weight:700;line-height:1.2}} .kpi-label{{font-size:12px;margin-top:2px;opacity:.9}}
             .muted{{color:#57606a;font-size:12px;font-weight:400}} .hint{{color:#57606a;font-size:11px;font-weight:400}}
             .right-group{{margin-left:auto;display:inline-flex;flex-wrap:wrap;gap:5px;align-items:center}}
+            .category{{display:inline-flex;align-items:center;gap:5px}} .category+.category{{margin-left:10px}}
             .repo-card{{background:#fff;border:1px solid #d0d7de;border-radius:10px;margin-bottom:18px;overflow:hidden}}
             .repo-header{{padding:14px 18px;background:#f6f8fa;display:flex;align-items:center;gap:10px;flex-wrap:wrap}}
             .repo-card[open]>.repo-header{{border-bottom:1px solid #d0d7de}} .repo-header:hover{{background:#eef1f4}}
