@@ -225,8 +225,9 @@ jobs:
           TARGET_URL: ${{ secrets.TARGET_URL }}
         run: |
           CLEAN_URL="${TARGET_URL%/}"
-          HTTP_CODE=$(curl -sS -k --max-time 10 -o /dev/null -w "%{http_code}" "${CLEAN_URL}" || echo "000")
-          if [ "$HTTP_CODE" = "000" ] || [ "$HTTP_CODE" -ge 502 ]; then
+          HTTP_CODE=$(curl -sS -k --max-time 10 -o /dev/null -w "%{http_code}" "${CLEAN_URL}" 2>/dev/null || true)
+          HTTP_CODE="${HTTP_CODE:-000}"
+          if [ "$HTTP_CODE" = "000" ] || [ "$HTTP_CODE" -ge 502 ] 2>/dev/null; then
             echo "UNREACHABLE (HTTP ${HTTP_CODE})" > out/_dynamic_web_scans/ffuf_status.txt
           else
             echo "OK (HTTP ${HTTP_CODE})" > out/_dynamic_web_scans/ffuf_status.txt
