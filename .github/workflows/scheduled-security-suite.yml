@@ -86,6 +86,9 @@ jobs:
   scan_repos:
     name: "1. Scan ${{ matrix.repo }}"
     needs: discover_repos
+    permissions:
+      contents: read
+      security-events: read
     if: needs.discover_repos.outputs.repos != '[]'
     runs-on: ubuntu-latest
     env:
@@ -116,7 +119,7 @@ jobs:
           SH
 
       - name: Checkout Target Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           repository: ${{ matrix.repo }}
           persist-credentials: false
@@ -152,7 +155,7 @@ jobs:
 
       # 工具 3：Checkov (IaC)
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: '3.11'
 
@@ -308,7 +311,7 @@ jobs:
           done
 
       - name: Upload Repo Scan Reports
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: repo-report-${{ steps.meta.outputs.slug }}
           path: ${{ steps.meta.outputs.dir }}/
@@ -393,7 +396,7 @@ jobs:
           fi
 
       - name: Upload Dynamic Web Scan Reports
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: dynamic-web-scans
           path: out/_dynamic_web_scans/
@@ -417,8 +420,19 @@ jobs:
               count = 0
               for site in sites:
                   alerts = site["alerts"]
-                  if not isinstance(alerts, list) or not all(isinstance(a, dict) and a.get("name") for a in alerts):
+                  if not isinstance(alerts, list):
                       raise ValueError
+                  for alert in alerts:
+                      if not isinstance(alert["name"], str) or not alert["name"].strip():
+                          raise ValueError
+                      if str(alert["riskcode"]) not in ("0", "1", "2", "3"):
+                          raise ValueError
+                      instances = alert.get("instances", [])
+                      if not isinstance(instances, list) or not all(isinstance(x, dict) for x in instances):
+                          raise ValueError
+                      qty = str(alert.get("count", len(instances)))
+                      if not qty.isdecimal() or int(qty) < max(1, len(instances)):
+                          raise ValueError
                   count += len(alerts)
           except (OSError, ValueError, KeyError, TypeError):
               raise SystemExit("::error::Missing or invalid ZAP report. Email suppressed.")
@@ -450,7 +464,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download All Artifacts
-        uses: actions/download-artifact@v4.1.8
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           path: raw-reports
 
@@ -512,12 +526,14 @@ jobs:
           echo "ZIP_FILE=$ZIP_FILE" >> $GITHUB_ENV
 
       - name: Upload Combined Report Archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: combined-security-reports
           path: ${{ env.ZIP_FILE }}
 
       - name: Generate Intuitive HTML Digest Email
+        env:
+          ZAP_HAS_ALERTS: ${{ needs.dynamic_scans.outputs.zap_alerts }}
         run: |
           python3 - << 'EOF'
           import json, os, html, re
@@ -752,11 +768,39 @@ jobs:
                   pkg["fix"] = fixed_candidate(key[1], evidence) if key[2] == "npm" or unanimous else ""
               return findings, meta
 
+          def codeql_score(value):
+              try:
+                  score = float(value)
+              except (ValueError, TypeError, OverflowError):
+                  return 0
+              return score if 0 < score <= 10 and not isinstance(value, bool) else 0
+
+          def codeql_severity(score):
+              for threshold, severity in [(9, "Critical"), (7, "High"), (4, "Medium"), (0.1, "Low")]:
+                  if score >= threshold:
+                      return severity
+              return "Unknown"
+
+          def codeql_message(item):
+              # SARIF 的数字链接指向 relatedLocations，不是网页链接。
+              refs = {}
+              for ref in report_rows(item.get("relatedLocations", [])):
+                  loc = ref.get("physicalLocation", {})
+                  uri = loc.get("artifactLocation", {}).get("uri")
+                  line = loc.get("region", {}).get("startLine")
+                  if uri and line and "id" in ref:
+                      refs[str(ref["id"])] = f"{uri}:{line}"
+              def expand(match):
+                  label, key = match.groups()
+                  return f"{label} ({refs[key]})" if key in refs else label
+              return re.sub(r"\[([^\]\n]+)\]\((\d+)\)", expand, item["message"]["text"])
+
           def load_codeql(d, meta):
               if not meta["public"]:
                   return [], "Skipped", "Private repository"
               states = dict(meta["codeql"])
               findings = []
+              diagnostic_details = {}
               for language, state in states.items():
                   if state != OK:
                       continue
@@ -765,23 +809,49 @@ jobs:
                       runs = report_rows(report["runs"])
                       require(report["version"] == "2.1.0" and runs)
                       items = []
+                      affected_files = set()
+                      diagnostics = 0
                       for run in runs:
-                          require(run["tool"]["driver"]["name"] == "CodeQL")
-                          require(all(x.get("executionSuccessful") is not False for x in report_rows(run.get("invocations", []))))
+                          driver = run["tool"]["driver"]
+                          require(driver["name"] == "CodeQL")
+                          scores = {rule["id"]: codeql_score(rule.get("properties", {}).get("security-severity"))
+                                    for rule in report_rows(driver.get("rules", []))}
+                          for invocation in report_rows(run.get("invocations", [])):
+                              require(invocation["executionSuccessful"] is True)
+                              for note in report_rows(invocation.get("toolExecutionNotifications", [])):
+                                  kind = note.get("descriptor", {}).get("id", "")
+                                  if note.get("level") != "error" and not kind.endswith(("/parse-error", "/extraction-errors")):
+                                      continue
+                                  diagnostics += 1
+                                  for location in report_rows(note.get("locations", [])):
+                                      uri = location.get("physicalLocation", {}).get("artifactLocation", {}).get("uri")
+                                      if uri:
+                                          affected_files.add(uri)
                           for item in report_rows(run["results"]):
                               loc = (item.get("locations") or [{}])[0].get("physicalLocation", {})
                               path = loc.get("artifactLocation", {}).get("uri", "-")
                               line = loc.get("region", {}).get("startLine", "?")
+                              score = scores.get(item["ruleId"], 0)
                               items.append({"rule": str(item["ruleId"]), "loc": f"{path}:{line}",
-                                            "msg": str(item["message"]["text"]), "language": language})
+                                            "msg": codeql_message(item), "language": language,
+                                            "score": score, "sev": codeql_severity(score)})
+                      if diagnostics:
+                          states[language] = PARTIAL
+                          diagnostic_details[language] = (f", {len(affected_files)} affected files" if affected_files
+                                                          else f", {diagnostics} diagnostics")
                       findings.extend(items)
                   except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError):
                       states[language] = FAILED
-              done = sum(s == OK for s in states.values())
               if not states:
                   return [], NA, "No recognized CodeQL language"
-              state = OK if done == len(states) else PARTIAL if done else FAILED if FAILED in states.values() else "Not covered"
-              detail = ", ".join(f"{lang} ({state})" for lang, state in states.items())
+              if all(s == OK for s in states.values()):
+                  state = OK
+              elif any(s in (OK, PARTIAL) for s in states.values()):
+                  state = PARTIAL
+              else:
+                  state = FAILED if FAILED in states.values() else "Not covered"
+              detail = ", ".join(f"{lang} ({status}{diagnostic_details.get(lang, '')})" for lang, status in states.items())
+              findings.sort(key=lambda it: (-it["score"], it["rule"], it["loc"]))
               return findings, state, detail
 
           repos_data = []
@@ -790,6 +860,10 @@ jobs:
               repo_name = (d / "repo_name.txt").read_text(encoding="utf-8").strip()
               meta = json.loads((d / "scan-meta.json").read_text(encoding="utf-8"))
               ql_items, ql_state, ql_detail = load_codeql(d, meta)
+              ql_counts = Counter(it["sev"] for it in ql_items)
+              ql_breakdown = ", ".join(f"{ql_counts[s]} {s}" for s in SEV_ORDER if ql_counts[s])
+              if ql_state in (PARTIAL, FAILED):
+                  print(f"::warning::{slug} CodeQL — {ql_state}: {ql_detail}")
               packages = meta["packages"]
               revision = meta["commit"][:12]
               sg_all, code_state, sg_info = load_scan(d, "semgrep", parse_semgrep, [])
@@ -815,7 +889,8 @@ jobs:
               states = (dep_state, code_state, config_state)
               inventory = f"Syft — {packages} packages" if packages is not None else "Syft — Scan Failed"
               coverage = (gr_info + " · " + tr_info + " · " + inventory, sg_info, ck_info,
-                          f"CodeQL — {ql_state}, {len(ql_items)} results, {ql_detail}, commit {revision}")
+                          f"CodeQL — {ql_state}, {len(ql_items)} results" + (f" ({ql_breakdown})" if ql_breakdown else "")
+                          + f", {ql_detail}, commit {revision}")
 
               by_sev = defaultdict(lambda: defaultdict(list))
               by_pkg = defaultdict(lambda: {"counts": Counter(), "top_rank": -1, "top_desc": ""})
@@ -843,6 +918,7 @@ jobs:
                   "slug": slug, "name": repo_name, "has_issue": has_issue,
                   "states": states, "coverage": coverage,
                   "ql_items": ql_items, "ql_state": ql_state, "ql_detail": ql_detail, "revision": revision,
+                  "ql_high": ql_counts["Critical"] + ql_counts["High"],
                   "inventory": inventory,
                   "crit_high": crit_high, "total_cves": total_cves, "total_pkgs": len(pkg_meta),
                   "by_sev": by_sev, "pkg_meta": pkg_meta, "top_deps": top_deps,
@@ -871,19 +947,29 @@ jobs:
           total_code_cfg = sum(len(r["sg_all"]) + len(r["ck_items"]) for r in repos_data)
 
           dyn_dir = Path("reports/_dynamic_web_scans")
+          dyn_enabled = (dyn_dir / "dyn_enabled.txt").exists()
+          zap_expected = os.environ.get("ZAP_HAS_ALERTS")
+          dyn_ran = dyn_enabled or (dyn_dir / "report_json.json").exists() or bool(zap_expected)
+          zap_ok = False
           zap_by_sev = defaultdict(list)
           zap_target = ""
-          if (dyn_dir / "report_json.json").exists():
+          if dyn_ran:
               try:
-                  zraw = json.loads((dyn_dir / "report_json.json").read_text(encoding="utf-8") or "{}")
+                  zraw = json.loads((dyn_dir / "report_json.json").read_text(encoding="utf-8"))
                   risk_map = {"3": "High", "2": "Medium", "1": "Low", "0": "Informational"}
-                  for site in (zraw.get("site") or []):
+                  sites = report_rows(zraw["site"])
+                  require(sites)
+                  for site in sites:
                       if not zap_target:
                           zap_target = site.get("@name", "")
-                      for al in (site.get("alerts") or []):
-                          rsev = risk_map.get(str(al.get("riskcode", "")), str(al.get("riskdesc", "Informational")).split(" ")[0].capitalize())
-                          insts = al.get("instances") or []
-                          cnt = int(al.get("count") or len(insts) or 1)
+                          require(isinstance(zap_target, str))
+                      for al in report_rows(site["alerts"]):
+                          require(isinstance(al["name"], str) and al["name"].strip())
+                          rsev = risk_map[str(al["riskcode"])]
+                          insts = report_rows(al.get("instances", []))
+                          qty = str(al.get("count", len(insts)))
+                          require(qty.isdecimal() and int(qty) >= max(1, len(insts)))
+                          cnt = int(qty)
                           first_loc = ""
                           if insts:
                               mth = insts[0].get("method", "")
@@ -893,15 +979,19 @@ jobs:
                           loc_str = f"{first_loc} ({cnt} instances)" if first_loc and cnt > 1 else (first_loc or f"{cnt} instance(s)")
                           raw_desc = html.unescape(re.sub(r"<[^>]+>", " ", str(al.get("desc", ""))))
                           zap_by_sev[rsev].append({
-                              "name": str(al.get("name") or al.get("alert") or "ZAP Alert").strip(),
+                              "name": al["name"].strip(),
                               "loc": loc_str,
                               "desc": one_complete_sentence(raw_desc),
                           })
-              except Exception:
-                  pass
+                  # 零告警必须由上游成功校验，避免归档缺失或被替换时误报 Clean。
+                  if zap_expected is not None or not zap_by_sev:
+                      require(zap_expected == ("true" if zap_by_sev else "false"))
+                  zap_ok = True
+              except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                  zap_by_sev.clear()
+                  zap_target = ""
+                  print("::warning::ZAP report missing, invalid or inconsistent with the validated scan.")
 
-          dyn_enabled = (dyn_dir / "dyn_enabled.txt").exists()
-          zap_ok = (dyn_dir / "report_json.json").exists()
           ffuf_items, ffuf_ok = [], False
           if dyn_enabled:
               try:
@@ -930,11 +1020,11 @@ jobs:
           ffuf_badge = pill("Failed / Unreachable", "#cf222e", "#ffebe9")
           if ffuf_ok:
               ffuf_badge = pill(f"{len(ffuf_items)} endpoints", "#0969da", "#ddf4ff") if ffuf_items else pill("0 matching paths", "#116329", "#dafbe1")
-          dyn_ran = dyn_enabled or zap_ok
           zap_total = sum(len(v) for v in zap_by_sev.values())
           zap_hi = len(zap_by_sev["High"])
           zap_med = len(zap_by_sev["Medium"])
           zap_low = len(zap_by_sev["Low"])
+          zap_info = len(zap_by_sev["Informational"])
           dyn_note = "Skipped (TARGET_URL not configured)"
 
           dep_kpi = kpi_count(total_crit_high, [0])
@@ -964,10 +1054,15 @@ jobs:
 
           def codeql_badge(r):
               state, count = r["ql_state"], len(r["ql_items"])
+              if count:
+                  high = r["ql_high"]
+                  badge = (pill(f"CodeQL {high} High/Crit / {count}", "#cf222e", "#ffebe9") if high
+                           else pill(f"CodeQL {count}", "#9a6700", "#fff8c5"))
+                  return badge + (" " + pill(PARTIAL, "#9a6700", "#fff8c5") if state == PARTIAL else "")
               if state == OK:
-                  return pill(f"CodeQL {count}", "#9a6700", "#fff8c5") if count else pill("CodeQL Clean", "#116329", "#dafbe1")
+                  return pill("CodeQL Clean", "#116329", "#dafbe1")
               color = ("#cf222e", "#ffebe9") if state == FAILED else ("#9a6700", "#fff8c5") if state in (PARTIAL, "Not covered") else ("#57606a", "#eaeef2")
-              return pill(f"CodeQL {count} · {state}" if count else f"CodeQL {state}", *color)
+              return pill(f"CodeQL {state}", *color)
 
           # 输出 1：精简版邮件正文 (email-report.html)
           summary_rows = ""
@@ -1009,7 +1104,7 @@ jobs:
               )
               sg_block = f'<div style="margin-top:10px;padding-top:8px;border-top:1px solid #eaeef2;font-size:12px;"><strong>Code (Semgrep, {len(r["sg_all"])}):</strong><ul style="margin:4px 0 0 0;padding-left:18px;">{sg_items_html}</ul></div>' if r["sg_all"] else ""
 
-              ql_rows = "".join(f'<li><code>{html.escape(it["rule"])}</code> <span style="color:#57606a;">({html.escape(it["loc"])})</span></li>' for it in r["ql_items"][:2])
+              ql_rows = "".join(f'<li>{pill(it["sev"], *SEV_STYLE[it["sev"]][:2])} <code>{html.escape(it["rule"])}</code> <span style="color:#57606a;">({html.escape(it["loc"])})</span></li>' for it in r["ql_items"][:2])
               ql_block = ""
               if ql_rows or r["ql_state"] in (PARTIAL, FAILED, "Not covered"):
                   ql_list = f'<ul style="margin:4px 0 0 0;padding-left:18px;">{ql_rows}</ul>' if ql_rows else ""
@@ -1030,7 +1125,8 @@ jobs:
           if dyn_ran:
               z_badges = " ".join(
                   pill(f"{cnt} {lbl}", fg, bg)
-                  for lbl, cnt, fg, bg in [("High", zap_hi, "#cf222e", "#ffebe9"), ("Medium", zap_med, "#9a6700", "#fff8c5"), ("Low", zap_low, "#57606a", "#eaeef2")]
+                  for lbl, cnt, fg, bg in [("High", zap_hi, "#cf222e", "#ffebe9"), ("Medium", zap_med, "#9a6700", "#fff8c5"),
+                                            ("Low", zap_low, "#57606a", "#eaeef2"), ("Informational", zap_info, "#0969da", "#ddf4ff")]
                   if cnt
               ) or (pill("Clean", "#116329", "#dafbe1") if zap_ok else pill("Scan Failed / Unreachable", "#cf222e", "#ffebe9"))
               top_zap = []
@@ -1038,7 +1134,8 @@ jobs:
                   for it in zap_by_sev[zsev]:
                       top_zap.append((zsev, it))
               z_list = "".join(f'<li style="margin-bottom:3px;"><code>{html.escape(it["name"])}</code> <span style="color:#57606a;">({html.escape(zsev)} &middot; {html.escape(it["loc"])})</span></li>' for zsev, it in top_zap[:3])
-              z_block = f'<div style="margin-top:8px;font-size:12px;"><strong>OWASP ZAP ({zap_total}):</strong> {z_badges}' + (f'<ul style="margin:4px 0 0 0;padding-left:18px;">{z_list}</ul>' if z_list else '') + '</div>'
+              z_label = f"OWASP ZAP ({zap_total})" if zap_ok else "OWASP ZAP"
+              z_block = f'<div style="margin-top:8px;font-size:12px;"><strong>{z_label}:</strong> {z_badges}' + (f'<ul style="margin:4px 0 0 0;padding-left:18px;">{z_list}</ul>' if z_list else '') + '</div>'
               f_list = "".join(f'<li style="margin-bottom:2px;"><code>{html.escape(it["path"])}</code> <span style="color:#57606a;">(HTTP {it["status"]})</span></li>' for it in ffuf_items)
               f_block = f'<div style="margin-top:8px;padding-top:8px;border-top:1px solid #eaeef2;font-size:12px;"><strong>Ffuf API Discovery:</strong> {ffuf_badge}' + (f'<ul style="margin:4px 0 0 0;padding-left:18px;">{f_list}</ul>' if f_list else '') + '</div>'
               tgt_right = f'<code>{html.escape(zap_target)}</code>' if zap_target else 'Dynamic Target'
@@ -1092,8 +1189,42 @@ jobs:
           Path("email-report.html").write_text(email_html, encoding="utf-8")
 
           # 输出 2：可折叠交互式网页附件 (security-digest.html)
+          # 目录和报告共用顺序编号，避免将仓库名直接用作锚点。
+          def contents_group(key, name, labels):
+              links = "".join(f'<a class="contents-link" href="#{key}-section-{i}">{html.escape(label)}</a>'
+                              for i, label in enumerate(labels, 1))
+              return (f'<div class="toc-set"><div class="toc-group"><a class="contents-link" href="#{key}">{html.escape(name)}</a></div>'
+                      f'<div class="toc-items">{links}</div></div>')
+
+          def overview_status(label, tone, note=""):
+              extra = f'<span class="coverage-note">{html.escape(note)}</span>' if note else ""
+              return f'<span class="overview-status">{extra}<span class="status {tone}">{html.escape(label)}</span></span>'
+
+          def repo_status(r):
+              # 折叠时仅提示最高风险及覆盖缺口，不把不同工具的结果相加。
+              states = (*r["states"], r["ql_state"])
+              note = "Scan failed" if FAILED in states else "Partial coverage" if any(
+                  state in (PARTIAL, "Not covered", "Skipped") for state in states) else ""
+              if r["by_sev"].get("Critical") or any(it["sev"] == "Critical" for it in r["ql_items"]):
+                  return overview_status("Critical findings", "red", note)
+              if r["crit_high"] or r["ql_high"]:
+                  return overview_status("High severity", "red", note)
+              if r["sg_by_sev"].get("ERROR"):
+                  return overview_status("Errors found", "red", note)
+              if r["total_cves"] or r["sg_all"] or r["ck_items"] or r["ql_items"]:
+                  return overview_status("Needs review", "amber", note)
+              if note:
+                  return overview_status(note, "red" if FAILED in states else "amber")
+              if all(state == NA for state in states):
+                  return overview_status(NA, "neutral")
+              return overview_status("Clean", "green")
+
+          repo_icon = '<svg class="overview-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 18V5a2 2 0 0 1 2-2h12v18H7a2 2 0 0 1 0-4h12M9 3v7l2-1.5 2 1.5V3"/></svg>'
+          web_icon = '<svg class="overview-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg>'
+          contents = []
           repo_blocks = ""
-          for r in repos_data:
+          for index, r in enumerate(repos_data, 1):
+              repo_id = f"repo-{index}"
               sca_badge, sg_badge, ck_badge = summary_badges(r)
 
               if r["total_cves"]:
@@ -1113,10 +1244,10 @@ jobs:
                           cve_rows = "".join(f'<div class="cve-row"><code class="cve-id">{html.escape(cid)}</code> <span class="desc">{html.escape(dsc or "See raw report in ZIP for details.")}</span></div>' for cid, dsc in sorted(cves))
                           pkg_blocks += f'<details class="pkg-item"><summary><code class="pkg-name">{html.escape(pkg)}</code> <span class="pkg-loc">{html.escape(meta["loc"])}</span><span class="right-group">{ver_html} {pill(f"{len(cves)} finding(s)", fg, bg)}</span></summary><div class="pkg-body">{cve_rows}</div></details>'
                       sev_layers += f'<details class="sev-layer" style="border-left:4px solid {bdr};"><summary class="sev-summary" style="background:{bg}55;">{pill(sev, fg, bg)} <span class="sev-meta">{cve_cnt} finding(s) across {pkg_cnt} package(s)</span><span class="right-group hint">Click &#9656; to expand</span></summary><div class="sev-body">{pkg_blocks}</div></details>'
-                  dep_section = f'<details class="section"><summary class="section-header"><span>1. Dependencies (SCA — Grype / Trivy)</span><span class="muted" title="{html.escape(r["coverage"][0])}">{r["total_pkgs"]} affected package versions, {r["total_cves"]} findings · {r["inventory"]}</span><span class="right-group">{sca_badge}</span></summary><div class="section-body">{sev_layers}</div></details>'
+                  dep_section = f'<details class="section" id="{repo_id}-section-1"><summary class="section-header"><span>1. Dependencies (SCA — Grype / Trivy)</span><span class="muted" title="{html.escape(r["coverage"][0])}">{r["total_pkgs"]} affected package versions, {r["total_cves"]} findings · {r["inventory"]}</span><span class="right-group">{sca_badge}</span></summary><div class="section-body">{sev_layers}</div></details>'
               else:
                   clean_dep = sca_badge
-                  dep_section = f'<div class="section clean-section"><div class="section-header"><span>1. Dependencies (SCA — Grype / Trivy)</span><span class="muted">{r["inventory"]}</span><span class="right-group">{clean_dep}</span></div></div>'
+                  dep_section = f'<div class="section clean-section" id="{repo_id}-section-1"><div class="section-header"><span>1. Dependencies (SCA — Grype / Trivy)</span><span class="muted">{r["inventory"]}</span><span class="right-group">{clean_dep}</span></div></div>'
 
               if r["sg_all"]:
                   sg_layers = ""
@@ -1127,29 +1258,40 @@ jobs:
                       fg, bg, bdr = ("#cf222e", "#ffebe9", "#ff8182") if sev == "ERROR" else ("#9a6700", "#fff8c5", "#d4a72c") if sev == "WARNING" else ("#57606a", "#eaeef2", "#d0d7de")
                       rows = "".join(f'<div class="item-row"><code>{html.escape(it["rule"])}</code> <span class="pkg-loc">{html.escape(it["loc"])}</span><div class="desc">{html.escape(it["msg"] or "See raw Semgrep report.")}</div></div>' for it in items)
                       sg_layers += f'<details class="sev-layer" style="border-left:4px solid {bdr};"><summary class="sev-summary" style="background:{bg}55;">{pill(sev, fg, bg)} <span class="sev-meta">{len(items)} finding(s)</span><span class="right-group hint">Click &#9656; to expand</span></summary><div class="sev-body">{rows}</div></details>'
-                  sg_section = f'<details class="section"><summary class="section-header"><span>2a. Code Analysis (SAST — Semgrep)</span><span class="muted">{html.escape(r["coverage"][1])}</span><span class="right-group">{sg_badge}</span></summary><div class="section-body">{sg_layers}</div></details>'
+                  sg_section = f'<details class="section" id="{repo_id}-section-2"><summary class="section-header"><span>2a. Code Analysis (SAST — Semgrep)</span><span class="muted">{html.escape(r["coverage"][1])}</span><span class="right-group">{sg_badge}</span></summary><div class="section-body">{sg_layers}</div></details>'
               else:
                   clean_sg = sg_badge
-                  sg_section = f'<div class="section clean-section"><div class="section-header"><span>2a. Code Analysis (SAST — Semgrep)</span><span class="right-group">{clean_sg}</span></div></div>'
+                  sg_section = f'<div class="section clean-section" id="{repo_id}-section-2"><div class="section-header"><span>2a. Code Analysis (SAST — Semgrep)</span><span class="right-group">{clean_sg}</span></div></div>'
 
               if r["ck_items"]:
                   ck_rows = "".join(f'<div class="item-row"><code>{html.escape(it["id"])}</code> <span class="pkg-loc">{html.escape(it["loc"])}</span><div class="desc">{html.escape(it["name"])}</div></div>' for it in r["ck_items"])
-                  ck_section = f'<details class="section"><summary class="section-header"><span>3. Configuration Audit (IaC — Checkov)</span><span class="muted">{html.escape(r["coverage"][2])}</span><span class="right-group">{ck_badge}</span></summary><div class="section-body"><details class="sev-layer" style="border-left:4px solid #ff8182;"><summary class="sev-summary" style="background:#ffebe955;">{pill("FAILED", "#cf222e", "#ffebe9")} <span class="sev-meta">{len(r["ck_items"])} failed check(s)</span><span class="right-group hint">Click &#9656; to expand</span></summary><div class="sev-body">{ck_rows}</div></details></div></details>'
+                  ck_section = f'<details class="section" id="{repo_id}-section-4"><summary class="section-header"><span>3. Configuration Audit (IaC — Checkov)</span><span class="muted">{html.escape(r["coverage"][2])}</span><span class="right-group">{ck_badge}</span></summary><div class="section-body"><details class="sev-layer" style="border-left:4px solid #ff8182;"><summary class="sev-summary" style="background:#ffebe955;">{pill("FAILED", "#cf222e", "#ffebe9")} <span class="sev-meta">{len(r["ck_items"])} failed check(s)</span><span class="right-group hint">Click &#9656; to expand</span></summary><div class="sev-body">{ck_rows}</div></details></div></details>'
               else:
                   clean_ck = ck_badge
-                  ck_section = f'<div class="section clean-section"><div class="section-header"><span>3. Configuration Audit (IaC — Checkov)</span><span class="right-group">{clean_ck}</span></div></div>'
+                  ck_section = f'<div class="section clean-section" id="{repo_id}-section-4"><div class="section-header"><span>3. Configuration Audit (IaC — Checkov)</span><span class="right-group">{clean_ck}</span></div></div>'
 
               ql_head = f'<span>2b. CodeQL</span><span class="muted">{html.escape(r["ql_detail"])} · {r["revision"]}</span><span class="right-group">{codeql_badge(r)}</span>'
               if r["ql_items"]:
-                  ql_rows = "".join(f'<div class="item-row"><code>{html.escape(it["rule"])}</code> <span class="pkg-loc">{html.escape(it["loc"])}</span><div class="desc">{html.escape(it["msg"])}</div></div>' for it in r["ql_items"])
-                  ql_section = f'<details class="section"><summary class="section-header">{ql_head}</summary><div class="section-body">{ql_rows}</div></details>'
+                  ql_layers = ""
+                  for sev in SEV_ORDER:
+                      items = [it for it in r["ql_items"] if it["sev"] == sev]
+                      if not items:
+                          continue
+                      fg, bg, bdr = SEV_STYLE[sev]
+                      rows = "".join(f'<div class="item-row"><code>{html.escape(it["rule"])}</code> <span class="pkg-loc">{html.escape(it["loc"])}</span><div class="desc">{html.escape(it["msg"])}</div></div>' for it in items)
+                      ql_layers += f'<details class="sev-layer" style="border-left:4px solid {bdr};"><summary class="sev-summary" style="background:{bg}55;">{pill(sev, fg, bg)} <span class="sev-meta">{len(items)} finding(s)</span><span class="right-group hint">Click &#9656; to expand</span></summary><div class="sev-body">{rows}</div></details>'
+                  ql_section = f'<details class="section" id="{repo_id}-section-3"><summary class="section-header">{ql_head}</summary><div class="section-body">{ql_layers}</div></details>'
               else:
-                  ql_section = f'<div class="section clean-section"><div class="section-header">{ql_head}</div></div>'
-              labels = "".join(f'<span class="category"><span class="muted">{label}</span>{badge}</span>' for label, badge in [("Dependencies", sca_badge), ("Code", sg_badge), ("Config", ck_badge)])
-              repo_blocks += f'<details class="repo-card"><summary class="repo-header"><span class="repo-title">{html.escape(r["name"])}</span><span class="right-group">{labels} {codeql_badge(r)}</span></summary><div class="repo-body">{dep_section}{sg_section}{ql_section}{ck_section}</div></details>'
+                  ql_section = f'<div class="section clean-section" id="{repo_id}-section-3"><div class="section-header">{ql_head}</div></div>'
+              owner, slash, name = r["name"].rpartition("/")
+              contents.append(contents_group(repo_id, name, ("Dependencies", "Semgrep", "CodeQL", "Checkov")))
+              title = f'<span class="repo-title"><span class="owner">{html.escape(owner)}{slash}</span>{html.escape(name)}</span>'
+              repo_blocks += (f'<details class="repo-card" id="{repo_id}"><summary class="repo-header">{repo_icon}{title}{repo_status(r)}</summary>'
+                              f'<div class="repo-body">{dep_section}{sg_section}{ql_section}{ck_section}</div></details>')
 
           dynamic_card = ""
           if dyn_ran:
+              web_id = f"repo-{total_repos + 1}"
               zap_badge = pill("Scan Failed / Unreachable", "#cf222e", "#ffebe9") if not zap_ok else (pill(f"{zap_hi} High / {zap_med} Med", "#cf222e" if zap_hi else "#9a6700", "#ffebe9" if zap_hi else "#fff8c5") if (zap_hi or zap_med) else (pill(f"{zap_total} Low/Info", "#57606a", "#eaeef2") if zap_total else pill("Clean", "#116329", "#dafbe1")))
               if zap_total:
                   z_layers = ""
@@ -1160,72 +1302,363 @@ jobs:
                       fg, bg, bdr = zsty
                       zrows = "".join(f'<div class="item-row"><code>{html.escape(it["name"])}</code> <span class="pkg-loc">{html.escape(it["loc"])}</span><div class="desc">{html.escape(it["desc"] or "See ZAP report in Actions Artifacts.")}</div></div>' for it in zitems)
                       z_layers += f'<details class="sev-layer" style="border-left:4px solid {bdr};"><summary class="sev-summary" style="background:{bg}55;">{pill(zsev, fg, bg)} <span class="sev-meta">{len(zitems)} alert(s)</span><span class="right-group hint">Click &#9656; to expand</span></summary><div class="sev-body">{zrows}</div></details>'
-                  zap_sec = f'<details class="section"><summary class="section-header"><span>1. Web Vulnerability Scan (DAST — OWASP ZAP)</span><span class="muted">{zap_total} alert(s)</span><span class="right-group">{zap_badge}</span></summary><div class="section-body">{z_layers}</div></details>'
+                  zap_sec = f'<details class="section" id="{web_id}-section-1"><summary class="section-header"><span>1. Web Vulnerability Scan (DAST — OWASP ZAP)</span><span class="muted">{zap_total} alert(s)</span><span class="right-group">{zap_badge}</span></summary><div class="section-body">{z_layers}</div></details>'
               else:
-                  zap_sec = f'<div class="section clean-section"><div class="section-header"><span>1. Web Vulnerability Scan (DAST — OWASP ZAP)</span><span class="right-group">{zap_badge}</span></div></div>'
+                  zap_sec = f'<div class="section clean-section" id="{web_id}-section-1"><div class="section-header"><span>1. Web Vulnerability Scan (DAST — OWASP ZAP)</span><span class="right-group">{zap_badge}</span></div></div>'
 
               if ffuf_items:
                   frows = "".join(f'<div class="item-row"><code>{html.escape(it["path"])}</code> <span class="pkg-loc">HTTP {html.escape(it["status"])} &middot; {html.escape(it["size"])} bytes</span><div class="desc">{html.escape(it["url"])}</div></div>' for it in ffuf_items)
-                  ffuf_sec = f'<details class="section"><summary class="section-header"><span>2. API Endpoint Discovery (Fuzzing — Ffuf)</span><span class="muted">{len(ffuf_items)} live endpoint(s)</span><span class="right-group">{ffuf_badge}</span></summary><div class="section-body"><details class="sev-layer" style="border-left:4px solid #54aeff;"><summary class="sev-summary" style="background:#ddf4ff55;">{pill("FOUND", "#0969da", "#ddf4ff")} <span class="sev-meta">{len(ffuf_items)} accessible path(s)</span><span class="right-group hint">Click &#9656; to expand</span></summary><div class="sev-body">{frows}</div></details></div></details>'
+                  ffuf_sec = f'<details class="section" id="{web_id}-section-2"><summary class="section-header"><span>2. API Endpoint Discovery (Fuzzing — Ffuf)</span><span class="muted">{len(ffuf_items)} live endpoint(s)</span><span class="right-group">{ffuf_badge}</span></summary><div class="section-body"><details class="sev-layer" style="border-left:4px solid #54aeff;"><summary class="sev-summary" style="background:#ddf4ff55;">{pill("FOUND", "#0969da", "#ddf4ff")} <span class="sev-meta">{len(ffuf_items)} accessible path(s)</span><span class="right-group hint">Click &#9656; to expand</span></summary><div class="sev-body">{frows}</div></details></div></details>'
               else:
-                  ffuf_sec = f'<div class="section clean-section"><div class="section-header"><span>2. API Endpoint Discovery (Fuzzing — Ffuf)</span><span class="right-group">{ffuf_badge}</span></div></div>'
+                  ffuf_sec = f'<div class="section clean-section" id="{web_id}-section-2"><div class="section-header"><span>2. API Endpoint Discovery (Fuzzing — Ffuf)</span><span class="right-group">{ffuf_badge}</span></div></div>'
 
-              tgt_lbl = f'<span class="muted">Target: {html.escape(zap_target)}</span>' if zap_target else ""
-              dynamic_card = f'<details class="repo-card"><summary class="repo-header"><span class="repo-title" style="color:#6e40c9;">Web / API Dynamic Scans (OWASP ZAP &amp; Ffuf)</span>{tgt_lbl}<span class="right-group">{zap_badge} {ffuf_badge}</span></summary><div class="repo-body">{zap_sec}{ffuf_sec}</div></details>'
+              tgt_lbl = f'<div class="muted target">Target: {html.escape(zap_target)}</div>' if zap_target else ""
+              if not zap_ok or not ffuf_ok:
+                  web_status = overview_status("Scan failed", "red")
+              elif zap_total:
+                  web_status = overview_status(f"{zap_total} alert" + ("s" if zap_total != 1 else ""),
+                                               "red" if zap_hi else "amber" if zap_med or zap_low else "neutral")
+              else:
+                  web_status = overview_status("No ZAP alerts", "green")
+              contents.append(contents_group(web_id, "Web / API scans", ("OWASP ZAP", "Ffuf")))
+              dynamic_card = (f'<details class="repo-card web" id="{web_id}"><summary class="repo-header">{web_icon}'
+                              f'<span class="repo-title">Web / API Dynamic Scans</span>{web_status}</summary>'
+                              f'<div class="repo-body">{tgt_lbl}{zap_sec}{ffuf_sec}</div></details>')
 
-          digest_html = f"""<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"><title>Cybersecurity Digest</title>
-          <style>
-            *{{box-sizing:border-box}} body{{margin:0;padding:28px 16px;background:#f6f8fa;color:#24292f;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;line-height:1.5}}
-            .container{{max-width:960px;margin:0 auto}} .header{{display:flex;justify-content:space-between;align-items:flex-end;flex-wrap:wrap;gap:12px;margin-bottom:18px}}
-            h1{{font-size:24px;margin:0 0 4px 0}} .subtitle{{font-size:13px;color:#57606a;margin:0}}
-            .controls button{{background:#fff;border:1px solid #d0d7de;border-radius:6px;padding:6px 12px;font-size:12px;font-weight:600;color:#24292f;cursor:pointer;margin-left:6px}}
-            .kpi-grid{{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:20px}}
-            .kpi{{background:#fff;border:1px solid #d0d7de;border-radius:8px;padding:14px;text-align:center}}
-            .kpi.danger{{background:#ffebe9;border-color:#ff8182;color:#cf222e}} .kpi.warn{{background:#fff8c5;border-color:#d4a72c;color:#9a6700}}
-            .kpi-num{{font-size:26px;font-weight:700;line-height:1.2}} .kpi-label{{font-size:12px;margin-top:2px;opacity:.9}}
-            .muted{{color:#57606a;font-size:12px;font-weight:400}} .hint{{color:#57606a;font-size:11px;font-weight:400}}
-            .right-group{{margin-left:auto;display:inline-flex;flex-wrap:wrap;gap:5px;align-items:center}}
-            .category{{display:inline-flex;align-items:center;gap:5px}} .category+.category{{margin-left:10px}}
-            .repo-card{{background:#fff;border:1px solid #d0d7de;border-radius:10px;margin-bottom:18px;overflow:hidden}}
-            .repo-header{{padding:14px 18px;background:#f6f8fa;display:flex;align-items:center;gap:10px;flex-wrap:wrap}}
-            .repo-card[open]>.repo-header{{border-bottom:1px solid #d0d7de}} .repo-header:hover{{background:#eef1f4}}
-            .repo-title{{font-size:17px;font-weight:700;color:#0969da}} .repo-body{{padding:14px 18px}}
-            details.section{{border:1px solid #eaeef2;border-radius:8px;margin-bottom:10px;background:#fff;overflow:hidden}} details.section:last-child{{margin-bottom:0}}
-            details.section>.section-header{{padding:10px 14px;font-size:14px;font-weight:700;background:#fbfcfd}} details.section[open]>.section-header{{border-bottom:1px solid #eaeef2}} details.section>.section-header:hover{{background:#f3f5f8}}
-            .section-body{{padding:10px 14px}}
-            .clean-section{{border:1px solid #eaeef2;border-radius:8px;margin-bottom:10px;padding:10px 14px;background:#fff}} .clean-section:last-child{{margin-bottom:0}}
-            .clean-section .section-header{{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:14px;font-weight:700;padding-left:22px}}
-            details>summary{{list-style:none;cursor:pointer;display:flex;align-items:center;gap:8px;flex-wrap:wrap;user-select:none}}
-            details>summary::-webkit-details-marker{{display:none}}
-            details>summary::before{{content:"▸";display:inline-block;width:14px;color:#57606a;font-size:13px;transition:transform .15s}}
-            details[open]>summary::before{{transform:rotate(90deg)}}
-            .sev-layer{{border:1px solid #d0d7de;border-radius:6px;margin-bottom:8px;overflow:hidden;background:#fff}}
-            .sev-summary{{padding:9px 12px;font-size:13px}} .sev-meta{{font-size:12px;font-weight:600}} .sev-body{{border-top:1px solid #eaeef2;padding:8px 12px;background:#fbfcfd}}
-            .pkg-item{{background:#fff;border:1px solid #eaeef2;border-radius:6px;margin-bottom:6px}} .pkg-item:last-child{{margin-bottom:0}}
-            .pkg-item>summary{{padding:8px 10px;font-size:13px}} .pkg-body{{border-top:1px solid #eaeef2;padding:8px 12px 8px 26px}}
-            .pkg-name{{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-weight:700}} .pkg-loc{{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;color:#57606a}}
-            .ver-old{{background:#ffebe9;color:#cf222e;font-family:monospace;font-size:11px;padding:1px 5px;border-radius:4px;font-weight:600}}
-            .ver-new{{background:#dafbe1;color:#116329;font-family:monospace;font-size:11px;padding:1px 5px;border-radius:4px;font-weight:600}}
-            .cve-row,.item-row{{padding:6px 0;border-top:1px dashed #eaeef2;font-size:12px}} .cve-row:first-child,.item-row:first-child{{border-top:none}}
-            .cve-id{{font-weight:700;margin-right:6px;white-space:nowrap}} .desc{{color:#4b5563;font-size:12px;line-height:1.5;margin-top:2px}}
-            .footer{{font-size:12px;color:#57606a;margin-top:18px;padding-top:12px;border-top:1px solid #d0d7de}}
-          </style></head><body><div class="container">
-            <div class="header"><div><h1>Cybersecurity Alert Digest</h1><p class="subtitle">Click any &#9656; to expand step by step: Repository &rarr; Category &rarr; Severity &rarr; Package &rarr; Advisory details.</p></div>
+          # 固定左侧目录，正文单独滚动。样式和脚本随附件保存，无外部依赖。
+          digest_css = r"""
+            *{box-sizing:border-box} body{margin:0;padding:28px 16px;background:#f6f8fa;color:#24292f;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;line-height:1.5}
+          .container{max-width:960px;margin:0 auto}
+          body{background:#f6f8fb;color:#1b283a;padding:38px 24px}
+          .header{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:21px}
+          h1{font-size:25px;font-weight:650;letter-spacing:-.65px;margin:0}
+          .controls{display:flex;gap:8px}
+          .controls button{background:#fff;border:1px solid #d8e0e8;border-radius:7px;padding:7px 13px;font:600 12px/1.4 "Segoe UI",Arial,sans-serif;color:#3e4c60;cursor:pointer}
+          .controls button:hover{color:#075abe;border-color:#93b3dc}
+          .kpi-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));margin-bottom:26px;background:#fff;border:1px solid #dce3ed;border-radius:13px;padding:21px 0}
+          .kpi{text-align:center;padding:0 10px}
+          .kpi+.kpi{border-left:1px solid #e3e8ef}
+          .kpi.danger .kpi-num{color:#bf263f}.kpi.warn .kpi-num{color:#996206}
+          .kpi-num{font-size:30px;letter-spacing:-.7px;font-weight:650;line-height:1.2}
+          .kpi-label{font-size:13px;margin-top:4px;color:#55667c;font-weight:500}
+          .muted{color:#57606a;font-size:12px;font-weight:400}.hint{color:#57606a;font-size:11px;font-weight:400}
+          .right-group{margin-left:auto;display:inline-flex;flex-wrap:wrap;gap:5px;align-items:center}
+          .repo-card{background:#fff;border:1px solid #dce3ed;border-radius:12px;margin-bottom:13px;overflow:hidden;box-shadow:0 1px 2px #19325204}
+          .repo-card>.repo-header{padding:20px 23px;display:grid;grid-template-columns:36px minmax(0,1fr) auto 12px;align-items:center;gap:15px}
+          .repo-card>.repo-header::before{display:none}
+          .repo-card>.repo-header::after{content:"";width:7px;height:7px;border-bottom:1.8px solid #6d7b90;border-right:1.8px solid #6d7b90;transform:rotate(45deg);margin:-4px 0 0 2px}
+          .repo-card[open]>.repo-header::after{transform:rotate(225deg);margin-top:4px}
+          .repo-card[open]>.repo-header{border-bottom:1px solid #e3e8ef}.repo-header:hover{background:#f9fbff}
+          .repo-title{font-size:17px;line-height:1.4;letter-spacing:-.15px;font-weight:650;overflow-wrap:anywhere}
+          .owner{color:#63728a;font-weight:400}
+          .repo-body{padding:14px 18px}
+          .overview-icon{width:36px;height:36px;padding:7px;border-radius:9px;background:#edf4ff;stroke:#3069b8;stroke-width:1.65;stroke-linecap:round;stroke-linejoin:round;fill:none}
+          .web .overview-icon{background:#f3eeff;stroke:#7746bc}
+          .target{margin:0 0 12px;overflow-wrap:anywhere}
+          .overview-status{display:flex;align-items:center;flex-wrap:wrap;gap:16px;margin-right:8px}
+          .coverage-note{font-size:12px;color:#7c5b1f}
+          .status{display:inline-flex;align-items:center;gap:7px;font-weight:600;font-size:12px;line-height:18px;border-radius:16px;padding:4px 11px}
+          .status::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
+          .status.red{background:#ffebed;color:#b72038}
+          .status.amber{background:#fff4da;color:#885700}
+          .status.green{background:#e1f7e9;color:#16683c}
+          .status.neutral{background:#ebf2fa;color:#375579}
+          @media(max-width:690px){
+           body{padding:22px 14px}h1{font-size:21px}.header{margin-bottom:16px}
+           .kpi-grid{margin-bottom:17px;padding:15px 0}.kpi-num{font-size:23px}.kpi-label{font-size:11px;line-height:1.4}.kpi{padding:0 5px}
+           .repo-card>.repo-header{padding:16px;grid-template-columns:32px minmax(0,1fr) 10px;gap:7px 11px}
+           .overview-icon{width:32px;height:32px;grid-row:1/3;align-self:start;padding:6px}
+           .repo-card>.repo-header::after{grid-column:3;grid-row:1/3}
+           .repo-title{font-size:15px}.overview-status{grid-column:2;gap:5px 10px;margin:0;flex-direction:row-reverse;justify-content:flex-end}
+           .status{font-size:11px;padding:2px 8px}.coverage-note{font-size:11px}
+           .repo-body{padding:10px}.repo-body .muted{overflow-wrap:anywhere}
+          }
+            details.section{border:1px solid #eaeef2;border-radius:8px;margin-bottom:10px;background:#fff;overflow:hidden} details.section:last-child{margin-bottom:0}
+            details.section>.section-header{padding:10px 14px;font-size:14px;font-weight:700;background:#fbfcfd} details.section[open]>.section-header{border-bottom:1px solid #eaeef2} details.section>.section-header:hover{background:#f3f5f8}
+            .section-body{padding:10px 14px}
+            .clean-section{border:1px solid #eaeef2;border-radius:8px;margin-bottom:10px;padding:10px 14px;background:#fff} .clean-section:last-child{margin-bottom:0}
+            .clean-section .section-header{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:14px;font-weight:700;padding-left:22px}
+            details>summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:8px;flex-wrap:wrap;user-select:none}
+            details>summary::-webkit-details-marker{display:none}
+            details>summary::before{content:"▸";display:inline-block;width:14px;color:#57606a;font-size:13px;transition:transform .15s}
+            details[open]>summary::before{transform:rotate(90deg)}
+            .sev-layer{border:1px solid #d0d7de;border-radius:6px;margin-bottom:8px;overflow:hidden;background:#fff}
+            .sev-summary{padding:9px 12px;font-size:13px} .sev-meta{font-size:12px;font-weight:600} .sev-body{border-top:1px solid #eaeef2;padding:8px 12px;background:#fbfcfd}
+            .pkg-item{background:#fff;border:1px solid #eaeef2;border-radius:6px;margin-bottom:6px} .pkg-item:last-child{margin-bottom:0}
+            .pkg-item>summary{padding:8px 10px;font-size:13px} .pkg-body{border-top:1px solid #eaeef2;padding:8px 12px 8px 26px}
+            .pkg-name{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-weight:700} .pkg-loc{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;color:#57606a}
+            .ver-old{background:#ffebe9;color:#cf222e;font-family:monospace;font-size:11px;padding:1px 5px;border-radius:4px;font-weight:600}
+            .ver-new{background:#dafbe1;color:#116329;font-family:monospace;font-size:11px;padding:1px 5px;border-radius:4px;font-weight:600}
+            .cve-row,.item-row{padding:6px 0;border-top:1px dashed #eaeef2;font-size:12px} .cve-row:first-child,.item-row:first-child{border-top:none}
+            .cve-id{font-weight:700;margin-right:6px;white-space:nowrap} .desc{color:#4b5563;font-size:12px;line-height:1.5;margin-top:2px}
+            .footer{font-size:12px;color:#57606a;margin-top:18px;padding-top:12px;border-top:1px solid #d0d7de}
+          /* Contents and reading layout */
+          :root{--bar:80px;--gap:20px}
+          body{padding:0 26px 32px}
+          .container{max-width:1240px;display:grid;grid-template-columns:242px minmax(0,1fr);gap:0 24px;align-items:start}
+          .header{grid-column:1/-1;position:sticky;top:0;z-index:5;margin:0;background:#f6f8fb;min-height:80px;padding:14px 0}
+          main{min-width:0;overflow-wrap:anywhere}
+          main :is(.repo-card,.section,.sev-layer){scroll-margin-top:calc(var(--bar) + 3px)}
+          .kpi-grid{margin-bottom:20px}
+          #contents{position:sticky;top:var(--bar);max-height:calc(100vh - var(--bar) - 20px);display:flex;flex-direction:column;background:white;border:1px solid #dce3ed;border-radius:13px;overflow:hidden;box-shadow:0 1px 2px #19325204}
+          .contents-title,.contents-link,.toc-section,.toc-group{display:flex;align-items:center}
+          #contents svg{width:17px;height:17px;flex:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;fill:none}
+          .contents-title{padding:17px 18px 13px;gap:10px;font-size:15px;font-weight:650;letter-spacing:-.2px}
+          .contents-title svg{color:#54657c}
+          #contents a{text-decoration:none;color:#44566d;font-size:13px;line-height:1.4;min-height:32px;border-radius:7px;padding:6px 10px;gap:9px;overflow-wrap:anywhere}
+          #contents a:hover,#contents button:hover{background:#f2f6fb;color:#1e529e}
+          #contents a:focus-visible,button:focus-visible,summary:focus-visible{outline:2px solid #4784d5;outline-offset:-2px}
+          .contents-top{padding:0 9px 10px;border-bottom:1px solid #e6ebf2}
+          .contents-tree{padding:1px 10px 7px;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:#cfd9e5 transparent}
+          .toc-set{padding:9px 0}
+          .toc-set+.toc-set{border-top:1px solid #edf0f5}
+          .toc-group{gap:1px}
+          #contents .toc-group a{flex:1;font-weight:650;font-size:14px;color:#1b283a;min-width:0}
+          #contents .toc-group svg{color:#3069b8}
+          #contents .is-web .toc-group svg{color:#7746bc}
+          #contents button{cursor:pointer;background:none;border:0;color:#63728a;border-radius:6px;padding:7px;display:flex;align-items:center;justify-content:center}
+          #contents button[aria-expanded="false"] svg{transform:rotate(-90deg)}
+          #contents .toc-items{margin:2px 0 0 18px;border-left:1px solid #dfe6ee;padding-left:7px}
+          #contents .toc-count{margin-left:auto;color:#718096;font-size:12px;line-height:1.5;font-variant-numeric:tabular-nums}
+          #contents .toc-section{font-weight:500}
+          #contents .toc-sub a{font-size:12px;min-height:27px;padding:4px 10px 4px 20px}
+          #contents .toc-sub a:before{content:"";width:7px;height:7px;border-radius:50%;background:var(--dot,#8c9bae);flex:none}
+          #contents .toc-sub{margin:3px 0 4px}
+          #contents .toc-sub[hidden],#contents .toc-items[hidden]{display:none}
+          #contents a[aria-current="location"],#contents a[aria-current="location"] .toc-count{background:#e9f2ff;color:#155cbb;font-weight:650}
+          #contents a.current-parent,#contents a.current-parent .toc-count{color:#155cbb;font-weight:650}
+          #contents .contents-foot{border-top:1px solid #e6ebf2;padding:8px 9px}
+          #contents .contents-foot a{font-size:12px;font-weight:600;color:#45618a}
+          #contents .contents-foot svg{width:15px;height:15px}
+          @media screen{
+           html,body{height:100%;margin:0;overflow:hidden}
+           body{padding:0 20px}
+           .container{height:100vh;height:100dvh;grid-template-rows:auto minmax(0,1fr);grid-template-columns:clamp(200px,20vw,242px) minmax(0,1fr);column-gap:22px;padding-bottom:16px}
+           .header{position:static;min-height:76px}
+           #contents{position:static;grid-column:1;grid-row:2;min-width:0;min-height:0;height:100%;max-height:100%;width:100%;align-self:start}
+           .contents-tree{min-height:0;flex:1;overflow-anchor:none}
+           .contents-title,.contents-top,.contents-foot{flex:none}
+           main{grid-column:2;grid-row:2;align-self:stretch;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;overflow-anchor:none;scrollbar-width:thin;scrollbar-color:#bdc9d8 transparent;padding:0 5px 8px 0;outline:none}
+           main :is(.repo-card,.section,.sev-layer){scroll-margin-top:6px}
+           main :is(summary,.section-header,.right-group,.repo-title,.pkg-name,.pkg-loc,.muted,.desc,.item-row,.cve-row){min-width:0;overflow-wrap:anywhere}
+           main :is(summary,.section-header) span{max-width:100%}
+           main span[style*="white-space:nowrap"]{white-space:normal!important}
+           .repo-card>.repo-header{grid-template-columns:36px minmax(0,1fr) minmax(0,max-content) 12px}
+           .overview-status{min-width:0}
+           .status{max-width:100%}
+          }
+          @media screen and (max-width:1050px){
+           body{padding:0 14px}.container{column-gap:14px;grid-template-columns:clamp(170px,23vw,205px) minmax(0,1fr)}
+           .header{min-height:66px}h1{font-size:22px}
+           #contents .toc-items{margin-left:8px;padding-left:5px}
+           .contents-tree{padding:1px 7px 6px}
+           #contents a{padding:6px 7px;gap:6px;font-size:12px}
+           #contents .toc-group a{font-size:13px}
+           #contents .toc-sub a{padding-left:11px}
+           #contents button{padding:5px}
+           .repo-card>.repo-header{padding:16px;gap:9px}
+           .repo-title{font-size:15px}.overview-status{margin:0;gap:7px}
+           .kpi-grid{padding:16px 0;margin-bottom:15px}.kpi-num{font-size:25px}.kpi-label{font-size:12px}
+           .repo-body{padding:10px}
+          }
+          @media screen and (max-width:870px){
+           .repo-card>.repo-header{grid-template-columns:30px minmax(0,1fr) 10px;gap:6px 10px;padding:14px}
+           .repo-card>.repo-header::after{grid-column:3;grid-row:1/3}
+           .overview-icon{width:30px;height:30px;grid-row:1/3;align-self:start;padding:6px}
+           .overview-status{grid-column:2;gap:5px 10px;flex-direction:row-reverse;justify-content:flex-end}
+           .status{font-size:11px;padding:2px 8px}.coverage-note{font-size:11px}
+           .clean-section .section-header{padding-left:0}
+           .section-body,.sev-body,.pkg-body{padding:8px}
+           .section-header .muted{flex-basis:100%;order:3}
+           .hint{display:none}
+          }
+          @media screen and (max-width:700px){
+           body{padding:0 9px}.container{column-gap:9px;grid-template-columns:clamp(130px,27vw,170px) minmax(0,1fr);padding-bottom:10px}
+           .header{gap:7px;padding:12px 0;min-height:58px}h1{font-size:18px}
+           .controls{gap:5px}.controls button{padding:6px 8px;font-size:11px}
+           .contents-title{font-size:13px;padding:13px 10px 10px;gap:6px}
+           .contents-top,.contents-tree,#contents .contents-foot{padding:4px}
+           #contents .toc-items{padding-left:0;margin:0;border:0}
+           #contents .toc-group a{font-size:12px;padding:5px 3px}
+           #contents .toc-group svg{display:none}
+           #contents .toc-group button{padding:3px}
+           #contents button svg{width:13px;height:13px}
+           #contents a{font-size:11.5px;padding:6px 5px;gap:3px}
+           #contents .toc-count{font-size:11px}
+           #contents .toc-sub a{font-size:11px;padding:4px 4px 4px 8px;gap:5px}
+           .toc-set{padding:5px 0}
+           .kpi-grid{padding:12px 0;gap:0;margin-bottom:10px}.kpi-num{font-size:21px}.kpi-label{font-size:11px}
+           .kpi{padding:0 4px}.repo-card{margin-bottom:10px}
+           .repo-body{padding:6px}
+           .section-body,.sev-body,.pkg-body,details.section>.section-header,.sev-summary,.pkg-item>summary,.clean-section{padding:7px}
+           .section-header>span:first-child{max-width:calc(100% - 22px)}
+           details.section>.section-header,.clean-section .section-header{font-size:13px}
+           .repo-card>.repo-header{padding:12px;column-gap:7px}
+           .repo-title{font-size:14px}
+           .repo-title .owner{display:block;font-size:12px}
+           .repo-header .status{font-size:11px}
+          }
+          @media screen and (max-width:510px){
+           .header{padding:9px 0;align-items:center;justify-content:space-between}.header h1{font-size:16px;line-height:1.2}
+           .header>div:first-child{flex:1;min-width:110px}
+           .controls button{font-size:10.5px;padding:6px 5px}
+           .container{grid-template-columns:clamp(103px,30vw,135px) minmax(0,1fr);column-gap:7px}body{padding:0 6px}
+           #contents .toc-count{display:none}
+           #contents .toc-group a{font-size:11px;padding-left:4px}
+           #contents .toc-group button{padding:2px}
+           #contents .toc-sub a{padding-left:4px}
+           #contents .contents-title{padding:11px 8px 6px}
+           #contents .contents-foot a{font-size:11px}
+           .kpi-grid{display:block;padding:6px 10px}
+           .kpi{display:flex;align-items:center;gap:8px;padding:6px 0}
+           .kpi+.kpi{border:0;border-top:1px solid #edf0f5}
+           .kpi-num{font-size:17px;min-width:31px;text-align:left}.kpi-label{text-align:left;margin:0;font-size:11px}
+           .repo-card>.repo-header{grid-template-columns:minmax(0,1fr) 10px;padding:11px}
+           .overview-icon{display:none}.repo-card>.repo-header::after{grid-column:2}
+           .overview-status{grid-column:1}.repo-title{font-size:13px}
+           .section-body,.sev-body,.pkg-body{padding:4px}
+           .right-group{margin-left:0}.repo-body .right-group{width:100%}
+           .ver-old,.ver-new,.cve-id{white-space:normal}
+           .pkg-item .pkg-loc{flex-basis:100%}
+          }
+          @media screen and (max-height:490px){
+           .header{min-height:46px;padding:6px 0}
+           .contents-title{display:none}
+           .contents-top,#contents .contents-foot{padding:3px 6px}
+          }
+          @media print{#contents,.controls{display:none!important}.container{display:block}.header{position:static}}
+          """
+
+          digest_script = r"""<script>(()=>{
+          'use strict';
+          const $=s=>document.querySelector(s), bar=$('.header'), tree=$('.contents-tree'), pane=$('main');
+
+          const all=(el,s)=>Array.from(el.querySelectorAll(s));
+          const targets=[], groups=[], branches=[];
+          const repoNames=['Dependencies','Semgrep','CodeQL','Checkov'], webNames=['OWASP ZAP','Ffuf'];
+          const colors={critical:'#b4233a',high:'#ef654c',medium:'#d89c18',low:'#8291a9',error:'#c62d44',warning:'#d89c18',info:'#3886cd',informational:'#3886cd'};
+          const make=(parent,tag,cls,txt='')=>{
+           const e=document.createElement(tag);e.className=cls;e.textContent=txt;parent.append(e);return e;
+          };
+          const icon=(e,path)=>{
+           const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
+           svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('aria-hidden','true');
+           const p=document.createElementNS(svg.namespaceURI,'path');p.setAttribute('d',path);svg.append(p);e.prepend(svg);
+          };
+          function link(parent,node,id,title,group,branch,qty){
+           const a=make(parent,'a','contents-link',title);a.href='#'+id;node.id=id;
+           if(qty)make(a,'span','toc-count',String(qty));
+           const obj={a,node,group,branch};targets.push(obj);return obj;
+          }
+          const topItem={node:$('.kpi-grid'),a:$('.contents-top a')};
+          targets.push(topItem);
+          const buttons=all(bar,'.controls button');
+          function subMenu(group,open){
+           group.btn.setAttribute('aria-expanded',String(open));group.items.hidden=!open;
+          }
+          all($('main'),'.repo-card').forEach((repo,i)=>{
+           const web=repo.classList.contains('web');
+           const key='repo-'+(i+1),title=web?'Web / API scans':repo.querySelector('.repo-title').textContent.split('/').pop();
+           const box=make(tree,'div','toc-set'+(web?' is-web':''));
+           const row=make(box,'div','toc-group');
+           const g={};groups.push(g);
+           const item=link(row,repo,key,title,g);
+           const image=repo.querySelector('svg').cloneNode(true);image.removeAttribute('class');item.a.prepend(image);
+           g.btn=make(row,'button','toc-collapse');
+           icon(g.btn,'M6 9l6 6 6-6');
+           g.items=make(box,'div','toc-items');g.items.id=key+'-items';
+           g.btn.setAttribute('aria-controls',g.items.id);
+           g.btn.setAttribute('aria-label','Toggle '+title+' sections');subMenu(g,true);
+           g.btn.onclick=()=>subMenu(g,g.items.hidden);
+           all(repo,'.section').forEach((sec,j)=>{
+            const id=key+'-section-'+(j+1);
+            const branch={};branches.push(branch);
+            const section=link(g.items,sec,id,(web?webNames:repoNames)[j]||sec.querySelector('.section-header span').textContent,g,branch,all(sec,'.item-row,.cve-row').length);
+            section.a.classList.add('toc-section');branch.root=section;
+            branch.sub=make(g.items,'div','toc-sub');branch.sub.hidden=true;
+            const levels=all(sec,'.sev-layer');
+            if(levels.length>1)levels.forEach((sev,k)=>{
+             const name=sev.querySelector('.sev-summary span').textContent.toLowerCase();
+             const child=link(branch.sub,sev,id+'-'+(k+1),name[0].toUpperCase()+name.slice(1),g,branch,all(sev,'.item-row,.cve-row').length);
+             child.a.style.setProperty('--dot',colors[name]||'#76869d');
+            });
+           });
+          });
+          let current,locked=null,frame=0;
+          function mark(item){
+           if(current===item){if(item.group)subMenu(item.group,true);return;}
+           if(current){current.a.removeAttribute('aria-current');current.branch?.root.a.classList.remove('current-parent');}
+           current=item;
+           branches.forEach(b=>b.sub.hidden=b!==item.branch||!b.sub.children.length);
+           if(item.group)subMenu(item.group,true);
+           item.a.setAttribute('aria-current','location');
+           if(item.branch&&item.branch.root!==item)item.branch.root.a.classList.add('current-parent');
+           if(item.group&&tree.clientHeight){
+            const a=item.a.getBoundingClientRect(),b=tree.getBoundingClientRect();
+            if(a.top<b.top||a.bottom>b.bottom)tree.scrollTop+=a.top-b.top-tree.clientHeight/3;
+           }
+          }
+          function locate(){
+           frame=0;
+           if(locked&&(Math.abs(locked.y-pane.scrollTop)<3||pane.scrollHeight<=pane.clientHeight+1||(locked.bottom&&pane.scrollHeight-pane.clientHeight-pane.scrollTop<2)))return;
+           locked=null;let hit=topItem;
+           const limit=pane.getBoundingClientRect().top+48;
+           for(const t of targets.slice(1)){
+            if(t.node.parentElement.closest('details:not([open])')||!t.node.getClientRects().length)continue;
+            const r=t.node.getBoundingClientRect();
+            if(r.top>limit)break;
+            if(r.bottom>limit-42)hit=t;
+           }
+           mark(hit);
+          }
+          function schedule(){if(!frame)frame=requestAnimationFrame(locate);}
+          pane.addEventListener('scroll',schedule,{passive:true});
+          window.addEventListener('resize',schedule);
+          document.querySelector('main').addEventListener('click',e=>{if(e.target.closest('summary')){locked=null;schedule()}});
+          function jump(item,keyboard=false){
+           mark(item);
+           if(item===topItem){pane.scrollTo(0,0);tree.scrollTop=0;}
+           else{
+            for(let n=item.node;n&&n.tagName!=='MAIN';n=n.parentElement)if(n.tagName==='DETAILS')n.open=true;
+            const top=item.node.getBoundingClientRect().top+pane.scrollTop-pane.getBoundingClientRect().top-6;
+            pane.scrollTop=top;
+            const focus=item.node.querySelector(':scope > summary')||item.node;
+            if(focus===item.node)focus.tabIndex=-1;
+            if(keyboard)focus.focus({preventScroll:true});
+           }
+           locked={y:pane.scrollTop, bottom:pane.scrollHeight-pane.clientHeight-pane.scrollTop<2};
+          }
+          for(const item of targets)item.a.onclick=e=>{e.preventDefault();jump(item,e.isTrusted&&e.detail===0)};
+          $('.contents-foot a').onclick=e=>{e.preventDefault();jump(topItem)};
+          buttons[0].onclick=()=>{const prev=current;all($('main'),'details').forEach(d=>d.open=true);jump(prev||topItem);};
+          buttons[1].onclick=()=>{all($('main'),'details').forEach(d=>d.open=false);jump(topItem);};
+          mark(topItem);schedule();
+          })();</script></body></html>"""
+
+          digest_html = f"""<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"><title>Cybersecurity Digest · Fixed contents</title>
+          <style>{digest_css}</style></head><body><div class="container">
+            <div class="header"><div><h1>Cybersecurity Alert Digest</h1></div>
             <div class="controls"><button onclick="document.querySelectorAll('details').forEach(d=>d.open=true)">Expand all</button><button onclick="document.querySelectorAll('details').forEach(d=>d.open=false)">Collapse all</button></div></div>
-            <div class="kpi-grid">
-              <div class="kpi"><div class="kpi-num">{affected_repos}/{total_repos}</div><div class="kpi-label">Repos Need Review</div></div>
-              <div class="kpi {'danger' if total_crit_high else ''}"><div class="kpi-num">{dep_kpi}</div><div class="kpi-label">Critical / High SCA Findings</div></div>
-              <div class="kpi {'warn' if total_code_cfg else ''}"><div class="kpi-num">{code_kpi}</div><div class="kpi-label">Semgrep &amp; Checkov Issues</div></div>
+            <nav id="contents" aria-label="Report contents">
+           <div class="contents-title"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13M3 6h.2M3 12h.2M3 18h.2"/></svg>Contents</div>
+           <div class="contents-top"><a class="contents-link" href="#overview"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg>Overview</a></div>
+           <div class="contents-tree"><noscript>{"".join(contents)}</noscript></div>
+           <div class="contents-foot"><a class="contents-link" href="#overview"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 21V6M5 13l7-7 7 7M4 3h16"/></svg>Back to top</a></div>
+          </nav>
+          <main id="report" tabindex="0" aria-label="Security report"><div class="kpi-grid" id="overview">
+              <div class="kpi"><div class="kpi-num">{affected_repos}/{total_repos}</div><div class="kpi-label">Repos to review</div></div>
+              <div class="kpi {'danger' if total_crit_high else ''}"><div class="kpi-num">{dep_kpi}</div><div class="kpi-label">High / critical SCA findings</div></div>
+              <div class="kpi {'warn' if total_code_cfg else ''}"><div class="kpi-num">{code_kpi}</div><div class="kpi-label">Semgrep &amp; Checkov issues</div></div>
             </div>
             {repo_blocks}
             {dynamic_card}
             {"" if dyn_ran else f'<div class="footer"><strong>Web / API Scans (OWASP ZAP &amp; Ffuf):</strong> {dyn_note}</div>'}
-          </div></body></html>"""
+          </main></div>{digest_script}"""
           Path("security-digest.html").write_text(digest_html, encoding="utf-8")
           EOF
 
       - name: Send Consolidated Report via Email
-        uses: dawidd6/action-send-mail@v3
+        uses: dawidd6/action-send-mail@27bf7a883db6de205849f760badd38a1a3ce0dd0 # v24
         with:
           server_address: ${{ secrets.MAIL_SERVER }}
           server_port: ${{ secrets.MAIL_PORT }}
