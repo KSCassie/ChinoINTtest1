@@ -472,21 +472,21 @@ jobs:
               except Exception:
                   pass
 
-            ffuf_items = []
-                    if (dyn_dir / "fuzz-results.json").exists():
-                        try:
-                            fraw = json.loads((dyn_dir / "fuzz-results.json").read_text(encoding="utf-8", errors="ignore") or "{}")
-                            for item in (fraw.get("results") or []):
-                                furl = str(item.get("url", ""))
-                                fpath = re.sub(r"^https?://[^/]+", "", furl) or "/"
-                                ffuf_items.append({
-                                    "path": fpath,
-                                    "url": furl,
-                                    "status": str(item.get("status", "")),
-                                    "size": str(item.get("length", "")),
-                                })
-                        except Exception as e:
-                            print("FFUF JSON parse error:", e)
+          ffuf_items = []
+          if (dyn_dir / "fuzz-results.json").exists():
+              try:
+                  fraw = json.loads((dyn_dir / "fuzz-results.json").read_text(encoding="utf-8", errors="ignore") or "{}")
+                  for item in (fraw.get("results") or []):
+                      furl = str(item.get("url", ""))
+                      fpath = re.sub(r"^https?://[^/]+", "", furl) or "/"
+                      ffuf_items.append({
+                          "path": fpath,
+                          "url": furl,
+                          "status": str(item.get("status", "")),
+                          "size": str(item.get("length", "")),
+                      })
+              except Exception as e:
+                  print("FFUF JSON parse error:", e)
 
           dyn_enabled = (dyn_dir / "dyn_enabled.txt").exists()
           zap_ok = (dyn_dir / "report_json.json").exists()
@@ -762,6 +762,6 @@ jobs:
           subject: "[Cybersecurity Digest] Multi-Repo Scheduled Scan Summary"
           to: ${{ secrets.MAIL_TO }}
           from: GitHub Security Bot <${{ secrets.MAIL_USERNAME }}>
-          
+
           html_body: file://email-report.html
           attachments: security-digest.html
